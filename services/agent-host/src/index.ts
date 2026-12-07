@@ -87,7 +87,7 @@ import {
   shadowedNames,
   type Skill,
 } from "./agent/skills.js";
-import { createSdkAcpClient } from "@scooter/claude-sdk-provider";
+import { BASH_TIMEOUT_MAX_S, createSdkAcpClient } from "@scooter/claude-sdk-provider";
 import { ensureGooseConfig } from "./agent/gooseConfig.js";
 import { catalogFromEnv, availableIds, contextLimitOf, modelAllowedFor, defaultFor, type ModelCatalog } from "./agent/models.js";
 import { createJobManager, noticeTail, type JobStatus, type JobRegistry } from "./session/jobManager.js";
@@ -109,6 +109,7 @@ import {
   type UntaintAnswerDeps,
   type UntaintRequest,
 } from "./session/taint.js";
+import { MAKE_PRIVATE_CONTRIB, answerMakePrivate, makePrivateMessage, type MakePrivateAnswerDeps } from "./session/makePrivate.js";
 import {
   answerWorkspaceExpand,
   parseWorkspaceLimits,
@@ -119,6 +120,7 @@ import {
 import type { WorkspaceToolsWiring } from "./agent/workspaceTools.js";
 import { mintConvToken } from "./auth/convToken.js";
 import { createMcpEndpoint, resolveConversation } from "./agent/mcpServer.js";
+import { createSandboxToolsEndpoint, SANDBOX_TOOLS_SERVER } from "./agent/sandboxToolsMcp.js";
 import { readSandboxFileBase64, IMAGE_MAX_BYTES, type ImageToolsWiring } from "./agent/imageTools.js";
 import type { VideoToolsWiring } from "./agent/videoTools.js";
 import type { ConversationToolsWiring } from "./agent/conversationTools.js";
@@ -149,6 +151,7 @@ import type { IncomingMessage } from "node:http";
 import { createMetrics, type MetricsSink } from "./metrics/metrics.js";
 import { parsePriceTable } from "./metrics/pricing.js";
 import { createGooseUsageReader } from "./metrics/gooseUsage.js";
+import { gooseSessionDbPath } from "./acp/gooseSessionDb.js";
 import type { ExecBackend, SandboxRef, SessionId } from "./types.js";
 import { resumeUnlessEnded } from "./session/resumeGuard.js";
 import { formatError, logger, type Logger } from "./log.js";
@@ -293,10 +296,9 @@ export function configFromEnv(): AgentHostConfig & AgentHostConfigExtra {
     },
     agent: useFakeAgent
       ? { command: process.execPath, args: [fakeAgentPath], env: {}, fake: true }
-      : // Without --with-builtin the agent gets no shell/file tools at all.
-        {
+      : {
           command: process.env.GOOSE_BIN ?? "goose",
-          args: ["acp", "--with-builtin", "developer"],
+          args: ["acp"],
           env: bedrockEnv(),
         },
   };
@@ -693,8 +695,7 @@ export async function main(
     fake_sandbox: config.fakeSandbox,
     in_cluster: process.env.KUBERNETES_SERVICE_HOST !== undefined,
   });
-  // Ensure goose's developer extension is enabled so shell/file tool calls go to the ACP
-  // client (the sandbox) rather than running locally; fatal on a real deployment.
+  // Disable goose's host-side built-ins; fatal on a real deployment.
   ensureGooseConfig(process.env.HOME, { fatal: !config.fakeSandbox });
   // The event log lives in Postgres and the file store keeps what is still on the state
   // volume (assets, goose state); without a DSN the event log is unavailable rather than
@@ -1442,14 +1443,31 @@ export async function main(
       }
     : undefined;
 
-  // conversation_status, and make_conversation_private: shared → private only; going shared
-  // stays the owner's PATCH.
+  // conversation_status and make_conversation_private, which only asks the owner.
   const conversationToolsWiring: ConversationToolsWiring = {
     get: (id) => sessions.get(id as SessionId),
     currentVisibility: async (id) =>
       (await store.readAccess?.(id as SessionId))?.visibility ?? sessions.get(id as SessionId)?.visibility ?? "shared",
-    makePrivate: async (id) => {
-      await sessions.setVisibility(id as SessionId, "private");
+    requestPrivate: async (id, reason) => {
+      const bridge = sessions.get(id as SessionId)?.bridge;
+      if (!bridge) throw new Error("this conversation has no live run to show the card in");
+      const requestId = `private-${randomUUID()}`;
+      bridge.raiseInterrupt({
+        id: requestId,
+        message: makePrivateMessage(reason),
+        options: [
+          { optionId: "approve", name: "Make private", kind: "allow_once" },
+          { optionId: "deny", name: "Keep shared", kind: "reject_once" },
+        ],
+        metadata: { contrib: MAKE_PRIVATE_CONTRIB, requestId, reason },
+        onAnswer: (optionId, approver) => {
+          if (optionId === null) return;
+          void answerPrivate(id, optionId, approver ?? { id }).catch((e) => {
+            hostLog.errorWith("make-private answer NOT applied", e, { conversation_id: id, request_id: requestId });
+            untaintDeps.tell(id, `The owner's answer to your make-private request could not be applied: ${e instanceof Error ? e.message : String(e)}`);
+          });
+        },
+      });
     },
     resources: resourceToolsWiring?.currentResources,
     taint: async (id, owner) => taintingAuthors(await authorStore.listTree(id), owner),
@@ -1499,6 +1517,17 @@ export async function main(
   };
   const answerUntaint = (id: string, requestId: string, optionId: string, approver: ApproverIdentity) =>
     answerUntaintCard(untaintDeps, id, requestId, optionId, approver);
+  const privateDeps: MakePrivateAnswerDeps = {
+    access: rootAccess,
+    makePrivate: async (id) => {
+      let root = sessions.get(id as SessionId);
+      while (root?.parentId) root = sessions.get(root.parentId as SessionId);
+      await sessions.setVisibility((root?.id ?? id) as SessionId, "private");
+    },
+    tell: untaintDeps.tell,
+  };
+  const answerPrivate = (id: string, optionId: string, approver: ApproverIdentity) =>
+    answerMakePrivate(privateDeps, id, optionId, approver);
   const answerWorkspace = (id: string, requestId: string, optionId: string, approver: ApproverIdentity) => {
     if (!workspaceLimits || !workspaceVolume) return Promise.reject(new Error("growing /workspace is not enabled here"));
     return answerWorkspaceExpand(
@@ -1513,13 +1542,15 @@ export async function main(
     );
   };
 
-  /** Untaint and workspace cards are answered here, others by the broker. */
+  /** Untaint, make-private and workspace cards are answered here. */
   const resolveApproval = (sessionId: string, contrib: string, requestId: string, optionId: string, approver: ApproverIdentity) =>
     contrib === UNTAINT_CONTRIB
       ? answerUntaint(sessionId, requestId, optionId, approver)
-      : contrib === WORKSPACE_EXPAND_CONTRIB
-        ? answerWorkspace(sessionId, requestId, optionId, approver)
-        : resolveApprovalForBroker(sessionId, contrib, requestId, optionId, approver);
+      : contrib === MAKE_PRIVATE_CONTRIB
+        ? answerPrivate(sessionId, optionId, approver)
+        : contrib === WORKSPACE_EXPAND_CONTRIB
+          ? answerWorkspace(sessionId, requestId, optionId, approver)
+          : resolveApprovalForBroker(sessionId, contrib, requestId, optionId, approver);
 
   // One HTTP client to the scheduler service, shared by the agent MCP tools and the UI
   // settings proxy, with every call scoped to an owner.
@@ -1544,6 +1575,17 @@ export async function main(
         client: schedulerClient,
         owner: async (id: string) => sessions.get(id as SessionId)?.owner ?? null,
         conversationOwner,
+        // Fails closed: an unreadable taint makes the prompt the agent's.
+        promptAuthor: async (id: string) => {
+          try {
+            const root = await rootAccess(id);
+            if (!root?.owner || root.visibility !== "private") return "agent";
+            return taintingAuthors(await authorStore.listTree(id), root.owner).length === 0 ? "owner" : "agent";
+          } catch (e) {
+            hostLog.warn("could not read a conversation's taint; its task prompt is the agent's", { conversation_id: id, error: formatError(e) });
+            return "agent";
+          }
+        },
       }
     : undefined;
 
@@ -1640,6 +1682,19 @@ export async function main(
       reason: !brokerMcpUrl ? "no BROKER_URL/BROKER_MCP_URL" : "no CONV_TOKEN_SECRET",
     });
   }
+
+  // goose's shell and file tools, run through each live bridge's exec.
+  const execByBridge = new WeakMap<object, ExecBackend>();
+  const sandboxTools = convTokenSecret
+    ? createSandboxToolsEndpoint({
+        baseUrl: process.env.AGENT_SELF_MODIFY_MCP_URL ?? `http://127.0.0.1:${config.port}`,
+        convTokenSecret,
+        execFor: (id) => {
+          const bridge = sessions.get(id as SessionId)?.bridge;
+          return bridge ? execByBridge.get(bridge) : undefined;
+        },
+      })
+    : undefined;
 
   // MCP servers declared in each conversation's pod, proxied here.
   const sandboxMcpServers = config.fakeSandbox
@@ -2022,12 +2077,13 @@ export async function main(
       resourceLookup,
       brokerMcpHandler: brokerMcpProxy ? (req, res, body) => brokerMcpProxy.handle(req, res, body) : undefined,
       sandboxMcpHandler: sandboxMcpProxy ? (req, res, body, name) => sandboxMcpProxy.handle(req, res, body, name) : undefined,
+      sandboxToolsHandler: sandboxTools ? (req, res, body) => sandboxTools.handle(req, res, body) : undefined,
       answerInterrupt: resumeInterrupt,
       // Relay the user's answer to the contrib that asked, shared with the revive re-raise.
       resolveApproval,
       grants,
       canApproveRequest: async (sessionId, contrib, requestId, approver) => {
-        if (contrib === UNTAINT_CONTRIB || contrib === WORKSPACE_EXPAND_CONTRIB) {
+        if (contrib === UNTAINT_CONTRIB || contrib === MAKE_PRIVATE_CONTRIB || contrib === WORKSPACE_EXPAND_CONTRIB) {
           const owner = (await rootAccess(sessionId))?.owner;
           return { canApprove: !!owner && approver.id === owner };
         }
@@ -2507,6 +2563,18 @@ export async function main(
               args: cfg.agent.args,
               env: { ...agentEnv, ...(await ownerIdentityEnv()) },
               exec,
+              sandboxTools: sandboxTools && mcpEndpoint
+                ? {
+                    server: {
+                      type: "http" as const,
+                      name: SANDBOX_TOOLS_SERVER,
+                      url: sandboxTools.url(),
+                      headers: mcpEndpoint.headersFor(conversationId, owner),
+                    },
+                    // Outlasts the longest bash timeout the tool accepts.
+                    timeoutS: BASH_TIMEOUT_MAX_S + 60,
+                  }
+                : undefined,
               // Back-pressure: auto-answer goose's approve-mode permission gate, rejecting the
               // next tool when a priority item waits; late-bound since `bridge` is assigned
               // below.
@@ -2518,6 +2586,10 @@ export async function main(
                 : undefined,
               // Record the raw ACP updates under this run (no-op when off).
               recordRaw: (u) => bridge.recordRawInput(u),
+              // Langfuse groups goose's traces by this session id.
+              sessionAs: cfg.agent.fake
+                ? undefined
+                : { id: conversationId, dbPath: gooseSessionDbPath({ ...process.env, ...agentEnv }) },
             })
       );
     };
@@ -2649,6 +2721,7 @@ export async function main(
 
     // Mirror bridge events to UI subscribers.
     bridge.onEvent((event) => server.broadcast(conversationId, event));
+    execByBridge.set(bridge, exec);
     return bridge;
   }
 }

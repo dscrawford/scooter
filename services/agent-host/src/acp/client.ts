@@ -22,6 +22,7 @@ import type * as schema from "@zed-industries/agent-client-protocol";
 
 import type { ExecBackend } from "../types.js";
 import { createSandboxClientHandlers } from "./sandboxHandlers.js";
+import { renameGooseSession } from "./gooseSessionDb.js";
 import {
   contextUsageFromUsageUpdate,
   filterUnsupportedSessionUpdates,
@@ -30,6 +31,8 @@ import {
 import { debug, debugError } from "../debug.js";
 import { filterCancelRequests } from "./cancelRequestFilter.js";
 import { installAcpSdkErrorLog } from "./sdkErrorLog.js";
+import { assertOnlyOffered, enabledExtensions, tapAgentInfo, type AgentInfo } from "./gooseExtensions.js";
+import type { OfferedMcpServer } from "../agent/mcpServerRegistry.js";
 import { logger, type Logger } from "../log.js";
 
 const gooseLog = logger("acp");
@@ -155,12 +158,16 @@ export interface AcpClientDeps {
   env: Record<string, string>;
   /** Services Goose's fs/* and terminal/* client-method calls. */
   exec: ExecBackend;
+  /** goose's shell and file tools, an MCP server that runs them in the sandbox. */
+  sandboxTools?: { server: OfferedMcpServer; timeoutS: number };
   /** Back-pressure: when set, goose runs with GOOSE_MODE=approve and each per-tool permission request is auto-answered, allowed normally but rejected when this returns true so goose ends the turn and the queued item injects. */
   shouldYield?: () => boolean;
   /** PreToolUse hooks at the tool gate; a returned reason rejects. */
   gateTool?: (call: { toolCallId: string; title: string; rawInput: unknown }) => Promise<string | undefined>;
   /** Transcript recorder for the test harness, called with each normalized ACP session/update goose sends. */
   recordRaw?: (update: SessionUpdate) => void;
+  /** The session id goose runs under, and goose's session DB. */
+  sessionAs?: { id: string; dbPath: string };
 }
 
 /** A request is an auto-answerable tool gate only when it offers both an allow-kind and a reject-kind option; an agent-presented choice must reach the UI. */
@@ -257,7 +264,8 @@ export async function createAcpClient(deps: AcpClientDeps): Promise<AcpClient> {
   // Adapt the child's Node stdio to the Web streams ndJsonStream expects.
   const toAgent = Writable.toWeb(child.stdin) as WritableStream<Uint8Array>;
   const fromAgent = Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>;
-  const rawStream: Stream = ndJsonStream(toAgent, fromAgent);
+  let agentInfo: AgentInfo | undefined;
+  const rawStream: Stream = tapAgentInfo(ndJsonStream(toAgent, fromAgent), (info) => (agentInfo = info));
 
   const updateCbs = new Set<(sessionId: string, u: SessionUpdate) => void>();
   const terminalCreatedCbs = new Set<(terminalId: string, command: string, args: string[]) => void>();
@@ -355,12 +363,30 @@ export async function createAcpClient(deps: AcpClientDeps): Promise<AcpClient> {
       return { protocolVersion: 1 };
     },
     async newSession(params) {
+      const offered = (params.mcpServers ?? []) as OfferedMcpServer[];
+      const allowed = [...offered, ...(deps.sandboxTools ? [deps.sandboxTools.server] : [])];
       const res = await conn.newSession({
         cwd: params.cwd,
-        // MCP servers the agent may call; empty when none are configured.
-        mcpServers: (params.mcpServers ?? []) as never,
+        mcpServers: offered as never,
+        _meta: { enabledExtensions: enabledExtensions(offered, deps.sandboxTools) },
       });
-      return { sessionId: res.sessionId };
+      try {
+        assertOnlyOffered(agentInfo, res._meta, allowed);
+        if (!deps.sessionAs) return { sessionId: res.sessionId };
+        // goose builds the row; we only rename it, then load.
+        renameGooseSession(deps.sessionAs.dbPath, res.sessionId, deps.sessionAs.id);
+        const loaded = await conn.loadSession({
+          sessionId: deps.sessionAs.id,
+          cwd: params.cwd,
+          mcpServers: offered as never,
+        });
+        assertOnlyOffered(agentInfo, loaded._meta, allowed);
+        return { sessionId: deps.sessionAs.id };
+      } catch (e) {
+        stopping = true;
+        await closeChild(child);
+        throw e;
+      }
     },
     async prompt(params) {
       const res = await conn.prompt({

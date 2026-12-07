@@ -429,8 +429,8 @@ in
                 ports = [{ name = "metrics"; containerPort = ccfg.metricsPort; }];
                 # requests == limits so the leader is never an eviction candidate.
                 resources = lib.mkDefault {
-                  requests = { cpu = "25m"; memory = "256Mi"; };
-                  limits = { cpu = "25m"; memory = "256Mi"; };
+                  requests = { cpu = "100m"; memory = "256Mi"; };
+                  limits = { cpu = "100m"; memory = "256Mi"; };
                 };
               };
             };
@@ -583,7 +583,7 @@ in
                 ];
                 readinessProbe.httpGet = { path = "/healthz"; port = "agui"; };
                 resources = lib.mkDefault {
-                  requests = { cpu = "50m"; memory = "64Mi"; };
+                  requests = { cpu = "10m"; memory = "64Mi"; };
                   limits = { memory = "128Mi"; };
                 };
               };

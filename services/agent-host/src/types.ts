@@ -35,7 +35,7 @@ export interface SessionConfig {
 export interface AgentLaunchConfig {
   /** Executable + args to start the ACP agent server over stdio. */
   command: string; // e.g. "goose"
-  args: string[]; // e.g. ["acp", "--with-builtin", "developer"]
+  args: string[]; // e.g. ["acp"]
   /** Extra env for the agent process (model keys, etc.). */
   env: Record<string, string>;
 }
@@ -60,7 +60,7 @@ export interface ExecRequest {
   env?: Record<string, string>;
   /** Fed on stdin, so large input avoids the argv limit. */
   stdin?: string;
-  /** Per-command deadline for `spawn`, overriding the backend default. */
+  /** Per-command deadline, overriding the backend default. */
   timeoutMs?: number;
 }
 

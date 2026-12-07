@@ -397,6 +397,10 @@
               grep -F 'launch.py edit --sandbox' ${marimoStart}
               grep -F '/_scooter/acp' ${marimoStart}
               grep -F -- '--base-url "$prefix/notebook"' ${marimoStart}
+              # marimo is pinned, and lists the page's origins for its kernel sockets.
+              grep -E -- '--with marimo==[0-9]+\.[0-9]+\.[0-9]+ ' ${marimoStart}
+              grep -F -- '"''${origin_args[@]}"' ${marimoStart}
+              grep -F -- '--allow-origins "''${SCOOTER_SERVICES_ORIGIN%/}"' ${marimoStart}
 
               # marimo opens notebooks computed: its start seeds runtime.auto_instantiate, but
               # only while marimo has no settings (it leaves an empty file), never over the user's.
@@ -415,6 +419,10 @@
           # dev-env-* so CI's existing matrix enumerates it; Linux-only like devEnvTests
           contribSandboxChecks = lib.optionalAttrs pkgs.stdenv.isLinux {
             dev-env-contrib-sandbox = contribSandbox;
+            dev-env-marimo-agent-panel = import ./contrib/marimo/tests/check.nix {
+              inherit lib;
+              pkgs = build.config.sandboxPkgs;
+            };
           };
 
           # Outputs needing the Linux-only sandbox image or claude-code.

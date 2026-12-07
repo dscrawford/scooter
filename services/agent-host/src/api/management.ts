@@ -227,6 +227,8 @@ export interface ManagementDeps {
   brokerMcpHandler?: (req: IncomingMessage, res: ServerResponse, body: unknown) => Promise<void>;
   /** The sandbox-MCP proxy, per server name; absent without a sandbox or token secret. */
   sandboxMcpHandler?: (req: IncomingMessage, res: ServerResponse, body: unknown, name: string) => Promise<void>;
+  /** goose's sandbox-routed shell and file tools; absent without a token secret. */
+  sandboxToolsHandler?: (req: IncomingMessage, res: ServerResponse, body: unknown) => Promise<void>;
   /** Upload caps served to the UI in /whoami's `limits` block (scooter.uploads). */
   uploadLimits?: { maxFileBytes: number; maxFilesPerMessage: number };
   /** Unfiled conversations' idle lifetime in hours, 0 forever; for /whoami. */
@@ -537,6 +539,17 @@ export function createManagementApi(deps: ManagementDeps): Router {
     };
     r.post("/broker-mcp", route as never);
     r.get("/broker-mcp", route as never);
+  }
+
+  // goose's shell and file tools, run in the conversation's sandbox.
+  if (deps.sandboxToolsHandler) {
+    const tools = deps.sandboxToolsHandler;
+    const route = async (ctx: { req: IncomingMessage; res: ServerResponse; body: <T>() => Promise<T> }) => {
+      const body = await ctx.body<unknown>().catch(() => undefined);
+      await tools(ctx.req, ctx.res, body);
+    };
+    r.post("/sandbox-tools-mcp", route as never);
+    r.get("/sandbox-tools-mcp", route as never);
   }
 
   // MCP servers declared in the conversation's own pod.
@@ -1694,6 +1707,7 @@ export function createManagementApi(deps: ManagementDeps): Router {
       const task = await scheduler.create(scopeOwner(ctx), {
         title: body.title, prompt: body.prompt, cron: body.cron, timezone: body.timezone, enabled: body.enabled,
         conversation_id: body.conversation_id || null,
+        prompt_author: "owner",
       });
       return { status: 201, json: task };
     } catch (e) {
@@ -1718,7 +1732,7 @@ export function createManagementApi(deps: ManagementDeps): Router {
       return { status: 400, json: { error: "conversation_id cannot be changed; recreate the task" } };
     }
     try {
-      const task = await scheduler.patch(scopeOwner(ctx), ctx.params.id, body);
+      const task = await scheduler.patch(scopeOwner(ctx), ctx.params.id, body.prompt === undefined ? body : { ...body, prompt_author: "owner" });
       if (!task) return { status: 404, json: { error: "not found" } };
       return { json: task };
     } catch (e) {

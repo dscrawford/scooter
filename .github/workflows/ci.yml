@@ -522,8 +522,8 @@ jobs:
     outputs:
       tests: ${{ steps.list.outputs.tests }}
     env:
-      # One VM test each for boot, rebuild, services and tooling.
-      CORE_TESTS: "dev-env-systemd-boot dev-env-scooter-rebuild dev-env-service dev-env-stub-tools"
+      # Boot, rebuild, services, tooling, and the marimo Agent panel bridge.
+      CORE_TESTS: "dev-env-systemd-boot dev-env-scooter-rebuild dev-env-service dev-env-stub-tools dev-env-marimo-agent-panel"
       FULL: ${{ needs.tier.outputs.full }}
       # Tests too expensive for per-PR runs (space-separated check names).
       HEAVY_TESTS: "dev-env-scooter-module"
@@ -2037,6 +2037,8 @@ jobs:
     # and the path filter would skip it.
     if: contains(github.event.pull_request.labels.*.name, 'e2e-full-flake-check')
     runs-on: [self-hosted, linux, x64, nix]
+    # 100 repetitions, run twice, overrun the 360-minute default.
+    timeout-minutes: 480
     permissions:
       contents: read
       pull-requests: write   # to post/update the sticky flake-verdict comment

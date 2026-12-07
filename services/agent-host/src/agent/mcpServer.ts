@@ -201,15 +201,17 @@ export async function buildServer(
       {
         title: "Make this conversation private",
         description:
-          "Make THIS conversation private, so only its owner can see or prompt it and the sandbox " +
-          "acts as the owner (their SSH key, their commit identity). One-way: only the owner can make " +
-          "it shared again, from the UI. Call it when the task needs the owner's own credentials and " +
-          "the conversation is shared. If anyone other than the owner has prompted this conversation, " +
-          "get the owner's explicit approval first, because their requests would then run as the owner.",
-        inputSchema: {},
+          "Ask the owner to make THIS conversation private, so only they can see or prompt it and the " +
+          "sandbox acts as them (their SSH key, their commit identity, forge tokens). Puts an approval " +
+          "card in the conversation with your reason; you get a message with the answer. One-way: only " +
+          "the owner can make it shared again, from the UI. Call it when the task needs the owner's own " +
+          "credentials and the conversation is shared, instead of asking in chat.",
+        inputSchema: {
+          reason: z.string().describe("Why the task needs the owner's credentials; the owner reads this."),
+        },
       },
-      async () =>
-        handleMakeConversationPrivate(conversation, conversationId) as Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }>,
+      async (args) =>
+        handleMakeConversationPrivate(conversation, conversationId, args) as Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }>,
     );
     if (conversation.requestUntaint) {
       server.registerTool(
@@ -532,8 +534,7 @@ export async function buildServer(
         title: "View an image in your sandbox",
         description:
           "Look at an image file in YOUR sandbox (a screenshot you took, a rendered chart, a downloaded PNG) and " +
-          `return it as an image you can see. Supports .png, .jpg, .jpeg, .gif and .webp up to ${IMAGE_MAX_BYTES / 1024 / 1024} MB. ` +
-          "Prefer it over a `read_image` tool if you have one: that reads a different machine's filesystem.",
+          `return it as an image you can see. Supports .png, .jpg, .jpeg, .gif and .webp up to ${IMAGE_MAX_BYTES / 1024 / 1024} MB.`,
         inputSchema: { path: z.string().describe("Path to the image in the sandbox; relative paths resolve under /workspace.") },
       },
       async (args) => handleViewImage(images, conversationId, args),

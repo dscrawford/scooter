@@ -1,0 +1,42 @@
+### 1. fresh k3d cluster
+--- NodeHosts:
+172.18.0.1 host.k3d.internal
+172.18.0.2 k3d-dnstest-server-0
+172.18.0.3 k3d-dnstest-serverlb
+
+--- coredns-custom:
+Error from server (NotFound): configmaps "coredns-custom" not found
+
+--- pod: nslookup -type=a host.k3d.internal
+Server:         10.43.0.10
+Address:        10.43.0.10:53
+
+Name:   host.k3d.internal
+Address: 172.18.0.1
+
+### 2. after k3s restart, no dns.hosts
+--- NodeHosts:
+172.18.0.2 k3d-dnstest-server-0
+
+--- coredns-custom:
+Error from server (NotFound): configmaps "coredns-custom" not found
+
+--- pod: nslookup -type=a host.k3d.internal
+Server:         10.43.0.10
+Address:        10.43.0.10:53
+
+** server can't find host.k3d.internal: SERVFAIL
+
+### 3. after k3s restart, dns.hosts."host.k3d.internal" = 192.0.2.123
+--- NodeHosts:
+172.18.0.2 k3d-dnstest-server-0
+
+--- coredns-custom:
+{"host.k3d.internal.server":"host.k3d.internal:53 {\n  hosts {\n    192.0.2.123 host.k3d.internal\n  }\n}\n"}
+--- pod: nslookup -type=a host.k3d.internal
+Server:         10.43.0.10
+Address:        10.43.0.10:53
+
+Name:   host.k3d.internal
+Address: 192.0.2.123
+

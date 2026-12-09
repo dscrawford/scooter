@@ -1,5 +1,6 @@
 import { defineConfig, type Plugin } from "vite";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { fileURLToPath, URL } from "node:url";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
@@ -33,6 +34,11 @@ function buildId(): Plugin {
   };
 }
 
+/** The release in the repo's VERSION file, shown in the header's about popover. */
+function scooterVersion(): string {
+  return readFileSync(new URL("../../VERSION", import.meta.url), "utf8").trim();
+}
+
 export default defineConfig({
   plugins: [react(), tailwindcss(), buildId()],
   // One deps cache per dev server; a shared one races.
@@ -40,6 +46,7 @@ export default defineConfig({
   // Define VITE_TELEMETRY_CONSOLE from the environment so it reaches import.meta.env when passed through playwright's webServer.env.
   define: {
     "import.meta.env.VITE_TELEMETRY_CONSOLE": JSON.stringify(process.env.VITE_TELEMETRY_CONSOLE),
+    "import.meta.env.VITE_SCOOTER_VERSION": JSON.stringify(scooterVersion()),
   },
   resolve: {
     alias: {
@@ -56,7 +63,7 @@ export default defineConfig({
         changeOrigin: true,
       },
       ...Object.fromEntries(
-        ["/agui", "/sessions", "/conversations", "/models", "/whoami", "/scheduled-tasks", "/user-skills", "/user-hooks", "/sandbox-sizes", "/themes", "/user-theme", "/remote-agent", "/users", "/folders", "/contrib-api"].map((p) => [
+        ["/agui", "/sessions", "/conversations", "/models", "/whoami", "/scheduled-tasks", "/user-skills", "/user-hooks", "/sandbox-sizes", "/themes", "/user-theme", "/remote-agent", "/users", "/roles", "/folders", "/contrib-api"].map((p) => [
           p,
           { target: process.env.AGENT_HOST_URL ?? "http://localhost:8080", changeOrigin: true },
         ]),

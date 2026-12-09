@@ -41,6 +41,31 @@ in
       '';
     };
 
+    # Where a refreshable credential asks for a new token (scooter_broker_lib.sources.refreshing).
+    credentialRefresh = {
+      url = mkOption {
+        type = types.str;
+        default = "";
+        example = "http://host.k3d.internal:47321";
+        description = ''
+          Base URL the broker POSTs `<url>/<secret>/<key>` to when a credential that opts in
+          (a `tokenproxy` contrib with scooter-local's `local.refresh`, or a contrib using
+          `RefreshingTokenSource`) is missing, about to expire, or refused with a 401. Whatever
+          answers should write a new value to that Secret key, signing the user in if it must;
+          the broker waits for the mounted file to change, then retries the request once.
+          `scooter-local refresher` is one such host. Empty turns refreshing off.
+        '';
+      };
+      timeout = mkOption {
+        type = types.ints.positive;
+        default = 180;
+        description = ''
+          Seconds a request waits for the new token. A Secret change takes up to about a
+          minute to reach the mounted file, and a browser sign-in takes longer.
+        '';
+      };
+    };
+
     # --- How a contrib reaches the broker Deployment ------------------------
     # A contrib's deployment.nix adds env, volumes and annotations to the
     # Deployment declared here through these seams, gated on its own `enable`.
@@ -138,7 +163,11 @@ in
       authorizationModelId = mkOption {
         type = types.str;
         default = "";
-        description = "OpenFGA authorization-model id (optional; latest used if empty).";
+        description = ''
+          Pin a hand-managed OpenFGA authorization model. Empty (the default) lets the
+          broker write Scooter's own model, the core `user` and `role` types plus each
+          enabled contrib's `fga.types`, whenever the store's latest differs.
+        '';
       };
       image = mkOption {
         type = types.str;
@@ -285,12 +314,17 @@ in
                   { name = "BROKER_DB_SSLMODE"; value = cfg.postgres.sslmode; }
                 ++ [
                   { name = "FORGE_PROXY_PORT"; value = toString bcfg.forgeProxy.port; }
+                ] ++ lib.optionals (bcfg.credentialRefresh.url != "") [
+                  { name = "CREDENTIAL_REFRESH_URL"; value = bcfg.credentialRefresh.url; }
+                  { name = "CREDENTIAL_REFRESH_TIMEOUT"; value = toString bcfg.credentialRefresh.timeout; }
                 ] ++ lib.optionals bcfg.fga.enable [
                   # Settings for the authorizer core/authz.py hands to every provider.
                   { name = "FGA_ENABLED"; value = "true"; }
                   { name = "FGA_API_URL"; value = bcfg.fga.apiUrl; }
                   { name = "FGA_STORE_ID"; value = bcfg.fga.storeId; }
                   { name = "FGA_AUTHORIZATION_MODEL_ID"; value = bcfg.fga.authorizationModelId; }
+                  { name = "FGA_TYPES"; value = builtins.toJSON (lib.foldl lib.recursiveUpdate { }
+                      (lib.mapAttrsToList (_: c: c.fga.types) (lib.filterAttrs (_: c: c.enable) config.contribs))); }
                 ]
                 # k8s silently keeps the last of a duplicated env name, so
                 # examples/check.nix asserts this container has none.

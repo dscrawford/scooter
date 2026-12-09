@@ -37,9 +37,11 @@ let
   fieldVal = tree: n: f:
     let r = builtins.tryEval (builtins.deepSeq (tree.${n}.${f} or null) (tree.${n}.${f} or null));
     in if r.success then { ok = r.value; } else null;
-  # name -> the deployment options a deployer actually set on it.
+  # name -> the deployment options a deployer actually set on it. Only the registry's own
+  # fields: one a preset adds to every contrib (scooter-local's `local`) has no baseline.
   deployerSet = n: lib.filter (f: fieldVal config.contribs n f != fieldVal bareContribs n f)
-    (lib.subtractLists (specFields ++ readOnlyFields n) (lib.attrNames config.contribs.${n}));
+    (lib.subtractLists (specFields ++ readOnlyFields n)
+      (lib.intersectLists (lib.attrNames (bareContribs.${n} or { })) (lib.attrNames config.contribs.${n})));
   # Only in-tree contribs have a baseline; one a deployment imports itself is skipped.
   unshippedConfigured = lib.filter (n: bareContribs ? ${n} && deployerSet n != [ ])
     (lib.attrNames (lib.filterAttrs (_: c: !c.enable) config.contribs));
@@ -324,7 +326,7 @@ in
   # ./testing.nix is absent on purpose (test-only overrides are opted into by a test
   # manifest), and the contribs arrive via `contribModules`, each declaring its own
   # `contribs.<name>` options and manifests with contrib/spec.nix as their schema.
-  imports = [ kubenix.modules.k8s ./images.nix ./availability.nix ./scooter-packages.nix ./db-spec.nix ./postgres.nix ./db-migrate.nix ./schema-gate.nix ./contrib-db.nix ./contrib-env.nix ./contrib-tokenproxy.nix ./contrib-approvals.nix ./broker.nix ./sandbox-pod.nix ./sandbox-volumes.nix ./webhooks.nix ./byoc.nix ./scheduler.nix ./conversation-controller.nix ./warm-store-controller.nix ./network-policy.nix ./legacy-state-migration.nix ./event-backfill.nix ./skills ]
+  imports = [ kubenix.modules.k8s ./images.nix ./availability.nix ./scooter-packages.nix ./db-spec.nix ./postgres.nix ./db-migrate.nix ./schema-gate.nix ./contrib-db.nix ./contrib-env.nix ./contrib-tokenproxy.nix ./contrib-approvals.nix ./roles.nix ./broker.nix ./sandbox-pod.nix ./sandbox-volumes.nix ./webhooks.nix ./byoc.nix ./scheduler.nix ./conversation-controller.nix ./warm-store-controller.nix ./network-policy.nix ./legacy-state-migration.nix ./event-backfill.nix ./skills ]
     ++ contribModules;
 
   # Declared only so a definition on the old root reaches `legacyRoot`'s message; no
@@ -1696,6 +1698,13 @@ in
             Authors a conversation's owner vouched for, which no longer taint it. A history
             of every clear: who cleared which author, when, and from the UI or the agent.'';
         };
+        role_members = {
+          writers = [ "agent-host" ];
+          readers = [ "broker" ];
+          note = ''
+            People an admin added to a role declared in `scooter.roles`, on top of its
+            locked Nix members. The broker reads them to resolve roles and seed OpenFGA.'';
+        };
       };
     };
 
@@ -2158,7 +2167,9 @@ in
                   { name = "AGENT_HOST_DB_LISTEN_PORT"; value = toString cfg.postgres.directPort; }
                 ] ++ lib.optional (cfg.postgres.directSslmode != null)
                   { name = "AGENT_HOST_DB_LISTEN_SSLMODE"; value = cfg.postgres.directSslmode; }))
-                ++ cfg.contribDbEnv."agent-host";
+                ++ cfg.contribDbEnv."agent-host"
+                # Roles gate the Admin Area and its role-member API.
+                ++ [ { name = "SCOOTER_ROLES"; value = cfg.rolesJson; } ];
                 volumeMounts = [
                   # Per-pod hot history cache.
                   { name = "state"; mountPath = "/var/lib/agent-host"; }

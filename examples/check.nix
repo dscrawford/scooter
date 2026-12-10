@@ -813,6 +813,7 @@ let
       contribs.gcp = lib.mkForce { enable = false; };
       contribs.atlassian = lib.mkForce { enable = false; };
       contribs.github.userAuth.enable = lib.mkForce false;
+      contribs.github.profiles.work.userAuth.enable = lib.mkForce false;
       contribs.gitlab.userAuth.enable = lib.mkForce false;
     };
   };
@@ -1745,6 +1746,25 @@ let
     }).config.kubernetes.resources; in
     (builtins.tryEval (builtins.deepSeq
       [ (contribEnvValue (deployEnv r "agent-broker") "GITHUB_PROFILES") r.configMaps.scooter-permissions-github.data ] true)).success;
+
+  # userAuth on a profile alone still brings its client secret and the OAuth callback base.
+  githubUserAuthOnProfileOnly =
+    let
+      e = evalPlatform {
+        module = { lib, ... }: {
+          imports = [ ./kubenix-config.nix ];
+          contribs.github.userAuth.enable = lib.mkForce false;
+          contribs.github.profiles = lib.mkForce {
+            a = { host = "ghe.example.com"; tokenSecret.name = "p"; userAuth = { enable = true; clientId = "cid"; clientSecretSecret.name = "cs"; }; };
+          };
+        };
+      };
+      env = deployEnv e.config.kubernetes.resources "agent-broker";
+      secret = map (x: x.valueFrom.secretKeyRef or null) (builtins.filter (x: x.name == "GITHUB_PROFILE_A_APP_CLIENT_SECRET") env);
+    in
+    contribEnvValue env "GITHUB_OAUTH_REDIRECT_URL" != null
+    && secret == [ { name = "cs"; key = "client-secret"; } ]
+    && (builtins.fromJSON (contribEnvValue env "GITHUB_PROFILES")).a.user_auth;
   githubProfilesProblems =
     let
       secretOf = n: map (e: e.valueFrom.secretKeyRef or null) (builtins.filter (e: e.name == n) brokerEnv);
@@ -1754,8 +1774,8 @@ let
       dotcom = extra: { host = "github.com"; tokenSecret = pat; } // extra;
     in
     (if builtins.fromJSON (contribEnvValue brokerEnv "GITHUB_PROFILES") == {
-          work = { host = "ghe.example.com"; owners = [ ]; app_id = ""; installation_id = ""; };
-          oss = { host = "github.com"; owners = [ "my-oss-org" ]; app_id = ""; installation_id = ""; };
+          work = { host = "ghe.example.com"; owners = [ ]; app_id = ""; installation_id = ""; user_auth = true; client_id = ""; };
+          oss = { host = "github.com"; owners = [ "my-oss-org" ]; app_id = ""; installation_id = ""; user_auth = false; client_id = ""; };
         } then [ ]
      else [ "broker.env.GITHUB_PROFILES is not the example's work and oss: ${contribEnvValue brokerEnv "GITHUB_PROFILES"}" ])
     ++ (if secretOf "GITHUB_PROFILE_WORK_TOKEN" == [ pat ] && secretOf "GITHUB_PROFILE_OSS_TOKEN" == [ { name = "oss-pat"; key = "token"; } ] then [ ]
@@ -1763,6 +1783,8 @@ let
     ++ (if sandboxEnv "GH_TOKEN" == "scooter-forge-proxy" && sandboxEnv "GH_ENTERPRISE_TOKEN" == "scooter-forge-proxy"
           && sandboxEnv "GH_HOST" == null && sandboxEnv "SCOOTER_GH_HOSTS" == "github.com ghe.example.com" then [ ]
         else [ "sandboxPod.extraEnv: gh lacks a placeholder for github.com or the GHES host, or SCOOTER_GH_HOSTS is wrong" ])
+    ++ (if githubUserAuthOnProfileOnly then [ ]
+        else [ "github.profiles: userAuth on a profile alone lost its client secret, its user_auth flag or the OAuth callback" ])
     ++ (if githubProfilesRenders { a = ghes; b = dotcom { owners = [ "x" ]; }; c = dotcom { owners = [ ]; }; } then [ ]
         else [ "github.profiles: a GHES profile and two github.com ones split by owner failed the render" ])
     ++ (if githubProfilesRenders { a = { host = "ghe.example.com"; appId = "1"; privateKeySecret.name = "k"; }; } then [ ]
@@ -1850,7 +1872,8 @@ let
     ++ (let d = k8sDoc; in
         if d != null
           && builtins.all (id: d.capabilities ? ${id}) (builtins.concatMap
-               (c: map (k: "${c}.${k}") [ "exec" "read" "secrets.helm" "secrets.read" "write" "write.cluster" ])
+               (c: map (k: "${c}.${k}") [ "exec" "read" "secrets.helm" "secrets.read" "write" "write.cluster"
+                 "deployments.restart" "scale" "configmaps.write" "pods.delete" ])
                [ "eks-prod" "home" "prod-eu" ])
           && d.capabilities."home.exec".scope == [ "labels" "container" "argv" ]
           && (builtins.head d.capabilities."home.write".match).exceptParams == { dryRun = "All"; }
@@ -1858,6 +1881,7 @@ let
           && d.rules."home.exec" == { effect = "ask"; ttl = 3600; via = [ "mcp" ]; }
           && d.rules."home.write.cluster" == { effect = "ask"; ttl = 3600; via = [ "mcp" ]; }
           && d.rules."prod-eu.write" == { effect = "ask"; ttl = 1800; via = [ "mcp" ]; approvers = [ "admin@example.com" ]; }
+          && d.rules."home.scale" == { effect = "ask"; ttl = 3600; priority = -1; }
           && d.unclassified == "deny"
         then [ ] else [ "scooter-permissions-k8s is not the per-cluster catalog folded with standard and tools-only: ${builtins.toJSON d}" ])
     # The Python tests load this rendering, so they test what ships.
@@ -1865,7 +1889,25 @@ let
               .config.kubernetes.resources.configMaps.scooter-permissions-k8s.data."k8s.json");
         in if got == builtins.fromJSON (builtins.readFile ../contrib/k8s/tests/catalog.json) then [ ]
         else [ "contrib/k8s/tests/catalog.json is stale; it should be ${builtins.toJSON got}" ])
+    # A catalog entry renders, RBAC fields as paths, on the clusters it names.
+    ++ (let d = builtins.fromJSON ((k8sWith {
+              clusters = { home.auth.inCluster = { }; prod-eu.auth.inCluster = { }; };
+              permissions.catalog."payments.write" = { description = "Change payments"; verbs = [ "patch" ];
+                apiGroups = [ "apps" ]; resources = [ "deployments" ]; namespaces = [ "payments-*" ]; clusters = [ "prod-*" ]; };
+              permissions.rules."prod-eu.payments.write" = { effect = "allow"; priority = 20; };
+            }).config.kubernetes.resources.configMaps.scooter-permissions-k8s.data."k8s.json");
+            m = builtins.head (d.capabilities."prod-eu.payments.write".match or [ { } ]);
+        in if !(d.capabilities ? "home.payments.write")
+          && m.host or "" == "prod-eu.k8s.scooter" && m.method or "" == "PATCH"
+          && m.path or "" == "/apis/apps/*/namespaces/payments-*/deployments/*"
+          && m.exceptParams or { } == { dryRun = "All"; }
+        then [ ] else [ "contribs.k8s.permissions.catalog did not render per cluster: ${builtins.toJSON d.capabilities}" ])
     ++ map (c: "contribs.k8s accepted ${c.what}") (builtins.filter (c: !(k8sThrows c.cfg)) [
+      { what = "a catalog entry with no verbs"; cfg = { clusters.a.auth.inCluster = { }; permissions.catalog.x.description = "x"; }; }
+      { what = "a catalog entry naming objects it creates"; cfg = { clusters.a.auth.inCluster = { };
+          permissions.catalog.x = { description = "x"; verbs = [ "create" ]; names = [ "web" ]; }; }; }
+      { what = "a {key} capture among other globs"; cfg = { clusters.a.auth.inCluster = { };
+          permissions.catalog.x = { description = "x"; verbs = [ "patch" ]; namespaces = [ "{namespace}" "kube-*" ]; }; }; }
       { what = "clusters.<c>.readOnly"; cfg = { clusters.a = { auth.inCluster = { }; readOnly = true; }; }; }
       { what = "clusters.<c>.approvers"; cfg = { clusters.a = { auth.inCluster = { }; approvers = [ "x@y" ]; }; }; }
       { what = "clusters.<c>.grants"; cfg = { clusters.a = { auth.inCluster = { }; grants.maxMinutes = 30; }; }; }

@@ -226,6 +226,8 @@ export interface ConversationLink {
     number?: number;
     issueKey?: string;
   };
+  /** A PR/MR's open, draft, merged or closed, when the forge told us; drives the UI's git icon. */
+  state?: string;
 }
 
 /** A link not stored because another conversation already owns its resource. */
@@ -275,6 +277,8 @@ export interface ConversationStore {
   readLifetimes?(ids: SessionId[]): Promise<Map<SessionId, number>>;
   /** Set the visibility of `rootId` and every descendant in one write; optional. */
   setVisibility?(rootId: SessionId, visibility: Visibility): Promise<void>;
+  /** Make `rootId`'s tree private and sealed for good; only the Postgres store can. */
+  seal?(rootId: SessionId, reason: string, at: number): Promise<void>;
   /** Mark a conversation one-shot; the router writes it in multi-replica. Optional. */
   setOneshot?(id: SessionId): Promise<void>;
   /** Read a conversation's owner and visibility fresh from the shared store, since another
@@ -1890,12 +1894,13 @@ export function createSessionManager(deps: SessionManagerDeps): SessionManager {
       // Drain the bridge's in-memory queue onto the entry before dropping the bridge so
       // already-sent messages survive; the optional call keeps a bridge without drainQueue from
       // failing the suspend.
-      const drained = entry.bridge?.drainQueue?.() ?? [];
-      if (drained.length > 0) {
+      // Re-drain: stop() discards prompts that land during the save.
+      const bridge = entry.bridge;
+      for (let drained = bridge?.drainQueue?.() ?? []; drained.length > 0; drained = bridge?.drainQueue?.() ?? []) {
         entry.pendingQueue = [...(entry.pendingQueue ?? []), ...drained];
         await saveMeta(entry); // durable before the teardown
       }
-      await entry.bridge?.stop();
+      await bridge?.stop();
       // A subagent's Sandbox is its parent's, which keeps running.
       if (!entry.parentId) await provisioner.suspend(entry.sandbox);
       entry.bridge = undefined;

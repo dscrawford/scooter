@@ -150,6 +150,8 @@ flake-specs: test/e2e/queue-durability.spec.ts test/e2e/ui-state-consistency.spe
 flake-repeat: 40                              # repetitions on the FAST job (cap 100)
 flake-full-repeat: 14                         # repetitions on the FULL job (cap 100)
 flake-mode: targeted                          # force the path: targeted | contention
+flake-repro: https://github.com/…#issuecomment-…  # optional repro script, see below
+flake-cpu-throttle: 20                        # optional built-in knobs, see below
 ```
 
 `flake-specs:` is optional — give it when the flake only reproduces under
@@ -269,6 +271,70 @@ calls it). Do not open-code `npx playwright test --project=full`: the recipe
 holds the `--workers` guard and the `E2E_TARGET`/`E2E_CLUSTER_URL` contract, and
 a run with workers measures nothing.
 
+### Repro scripts and the `flake-repro` workflow
+
+Repetitions alone rarely corner a 1-in-30 flake. A **repro script** changes the
+conditions instead. It lives in a **PR comment**, so it stays out of git
+history, and the PR body points at it:
+
+```
+flake-repro: https://github.com/chadac-me/scooter/pull/1498#issuecomment-123456789
+```
+
+The comment holds fenced blocks tagged `flake-repro <hook>`, any subset of:
+
+| Hook | Runs | For |
+|---|---|---|
+| `patch` | `git apply --index`, on **every** side (PR and control) before the build | A sleep that holds the suspected race open, extra logging. The control then fires nearly every time, and the fix must hold with the window open |
+| `setup` | Sourced once per side, after bring-up, so its `export`s reach the tests | Env vars, `kubectl set env`, seeding data |
+| `stress` | In the background during the repetitions, then killed | CPU or I/O load (`nix shell nixpkgs#stress-ng -c stress-ng --cpu 0`) |
+| `test` | Instead of Playwright/vitest, once per repetition; exit 0 is a pass | A sequence no spec covers, or a curl loop against the API. `$FLAKE_REPETITION` is the repetition number |
+
+The rules:
+
+- **Who may write it:** the PR author, a maintainer (OWNER, MEMBER,
+  COLLABORATOR) or the scooter app. Anyone else's comment fails the job. That's
+  no more power than a commit, since the labelled jobs already run PR code.
+- **It's part of the experiment.** A patch that doesn't apply to the base fails
+  the job, rather than leaving the control without it. The comment's verdict
+  names the script's hash, and editing the comment during the run fails the job
+  instead of posting a verdict.
+- **Run all four sides the same way.** `.github/scripts/flake-focus-run.sh` is
+  the single runner for the PR side, the control, both targets and the
+  workflow below. Change it there, not in `ci.yml`.
+
+**Reproduce before you fix: the `flake-repro` workflow.** It runs one side of
+the same experiment on a ref (default `main`) with no PR, no fix and no
+control. Its step summary says whether the flake fired, and at that rate how
+many repetitions a fix PR needs for a clean run to mean something:
+
+```
+gh workflow run flake-repro.yml -R chadac-me/scooter -f target=full \
+  -f test='starring files a conversation in Starred' \
+  -f specs='test/e2e/pgbouncer-pooler.spec.ts test/e2e/sessions.spec.ts' \
+  -f repeat=30 -f repro='https://github.com/chadac-me/scooter/issues/1551#issuecomment-…'
+```
+
+The inputs mirror the PR keys (`test`, `specs`, `mode`, `runner`, `repeat`,
+`repro`) and go through the same parser. With no PR there's no PR author, so
+the repro comment must come from a maintainer or the scooter app. A comment on
+the flake's ledger issue is a good home for it. Every repetition keeps a trace,
+uploaded as `flake-repro-results`.
+
+### Built-in knobs
+
+The common ways to change the conditions don't need a script. Each one is a line in the PR body (or the `flake-repro` workflow's `knobs` input, `;`-separated). Each applies to **every side**, PR and control alike, and the verdict footer names the knobs that ran:
+
+| Key | Does | Reach for it when |
+|---|---|---|
+| `flake-cpu-throttle: 20` | Chrome DevTools CPU throttling (2–50×) on every page | A UI race that a fast CPU always wins |
+| `flake-network: latency=200ms,down=1mbps,up=512kbps` | DevTools network emulation on every page (any subset) | Ordering between requests, or optimistic UI against a slow server |
+| `flake-stress: cpu=90` (`,io=2`) | stress-ng on the runner for the length of the repetitions, so on the k3d node too | Contention flakes, which only fire under load |
+| `flake-cold: each` | A fresh stack per repetition: a new process on fast, an agent-host restart on full | A flake that fires on the first test after boot |
+| `flake-trace: always` | A trace for every repetition, contention runs included | The failure needs evidence in contention mode |
+
+The control is now traced like the PR side, and its results upload as `test-results-control/`, so a failure on the base leaves evidence. A malformed knob fails the job before bring-up. The browser knobs and `flake-cold` don't apply to `flake-runner: vitest`. If stress-ng fails to start, the run fails instead of running without it.
+
 ### When is a flake fix DONE?
 
 **Read the heading of the job's comment section, not the check's colour.** The
@@ -305,6 +371,39 @@ Two more rules that catch most mistakes:
   "failed here and passed in every baseline run" is attributable to the change.
   A spec red in 1/5 baseline runs is a flake to take to
   `e2e-full-flake-check`, not a regression.
+
+### The flake lifecycle: reproduce, fix, or close
+
+Most flake PRs used to end in `⚠️ no power`: the agent guessed a cause, wrote a
+fix, and only then asked CI whether the flake fired at all. It usually didn't,
+so the PR proved nothing and waited for a human. Work in this order instead:
+
+1. **Reproduce on `main` first.** Before writing a fix, make the flake fire on
+   `main` on demand, locally or in CI. Raise the budget, add contention, move
+   to the full target, or widen the race with a local sleep. Don't open a fix
+   PR until the base rate is high enough that a clean run would be ≤5% likely
+   by luck (the report's sizing line gives the number).
+2. **Fix.** The PR body names the same experiment that reproduced it, so the
+   control fires.
+3. **Close anything that isn't `✅ … fixed`.** After at most one budget raise,
+   a PR with any other heading is closed (the report says so under the
+   heading). The closing comment records the hypothesis, the experiments, the
+   budgets and both rates. Then either:
+   - **start fresh** with a new hypothesis on a new branch, at most **two**
+     fresh starts per flake, or
+   - **give up**: add the flake to the **Unreproduced flakes** ledger issue
+     (label `flake-ledger`) and stop.
+4. **Check the ledger before starting.** One row per flake: test, first seen,
+   nightly rate, hypotheses tried (linking the closed PRs), candidate fixes,
+   and what evidence would help. Pick a flake back up only when there is new
+   evidence (a trace from `main`, a higher rate, a new failure message).
+   Otherwise skip it rather than open another PR.
+
+**Hardening is not a flake fix.** When a closed PR's change still looks right
+on its own merits (it follows a library's documented guidance, say), it may
+come back as a separate PR with no flake claim: no `flake-test:` line, no
+`flake-check` label, and no "fixes the flake" wording. It links the ledger row,
+and the row lists it as a candidate fix. The flake stays open in the ledger.
 
 ### Adding e2e-full tests: target them with `e2e-target`
 

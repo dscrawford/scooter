@@ -349,7 +349,10 @@ let
     ++ (if envValue (envOfDep "agent-host") "AGENT_HOST_DB_LISTEN_HOST" == [ directHost ] then [ ]
         else [ "agent-host AGENT_HOST_DB_LISTEN_HOST is not the server — its LISTEN breaks under transaction pooling" ])
     ++ (if envValue (envOfDep "conversation-router") "AGENT_HOST_DB_HOST" == [ directHost ] then [ ]
-        else [ "conversation-router AGENT_HOST_DB_HOST is not the server — its push loops LISTEN" ]);
+        else [ "conversation-router AGENT_HOST_DB_HOST is not the server — its push loops LISTEN" ])
+    ++ (if builtins.any (nixpkgsLib.hasInfix "kill -INT 1")
+          (poolerDep.spec.template.spec.containers.pgbouncer.lifecycle.preStop.exec.command or [ ]) then [ ]
+        else [ "pooler has no SIGINT preStop — SIGTERM waits on pooled clients until SIGKILL drops their queries" ]);
 
   # With the chat ingress disabled but a host set, PUBLIC_URL and AGENT_MANAGER_URL
   # must still populate from the host while no chat Ingress renders.
@@ -1621,7 +1624,36 @@ let
         else [ "broker.volumeMounts tokenproxy-billing not at /var/run/scooter/tokenproxy/billing" ])
     # The same contrib renders with `methods` alone, so the failure is the readOnly + methods throw.
     ++ (if (tokenproxyRenders { methods = [ "GET" "PROPFIND" ]; }) && !(tokenproxyRenders { readOnly = true; methods = [ "GET" ]; }) then [ ]
-        else [ "tokenproxy did not render with methods alone, or rendered with both readOnly and methods" ]);
+        else [ "tokenproxy did not render with methods alone, or rendered with both readOnly and methods" ])
+    ++ (if tokenproxyRenders { url = ""; } && !(builtins.fromJSON (tokenproxyEnvOf { url = ""; }).TOKENPROXY_PROVIDERS ? repo) then [ ]
+        else [ "tokenproxy with an empty url still reached TOKENPROXY_PROVIDERS" ])
+    # Airflow's context path reaches its API prefix and permissions.
+    ++ (if (tokenproxyCfg.airflow or null) == {
+          url = "https://airflow.example.com/team"; apiPrefixes = [ "/team/api/v1/" ];
+          methods = null;
+          credential = { kind = "bearer"; headerName = null; };
+        } then [ ]
+        else [ "broker.env.TOKENPROXY_PROVIDERS lacks the airflow preset: ${builtins.toJSON (tokenproxyCfg.airflow or null)}" ])
+    ++ (let d = builtins.fromJSON (res.configMaps.scooter-permissions-airflow.data."airflow.json" or "null"); in
+        if d != null && d.capabilities.write.match == [ { method = "POST|PUT|PATCH|DELETE"; path = "/team/api/v1/**"; } ]
+          && d.rules.write.effect or null == "ask" && d.rules.read == "allow" then [ ]
+        else [ "contribs.airflow's writes do not ask under /team: ${builtins.toJSON d}" ])
+    # credential.source reaches the broker only when set.
+    ++ (if (tokenproxyCredOf { kind = "multi-header"; source = "my-sso"; secret.name = "repo-session"; })
+          == { kind = "multi-header"; headerName = null; source = "my-sso"; }
+          && (tokenproxyCredOf { secret.name = "repo-token"; }) == { kind = "bearer"; headerName = null; } then [ ]
+        else [ "tokenproxy credential.source did not reach TOKENPROXY_PROVIDERS, or appeared unset" ]);
+  tokenproxyEnvOf = tp: builtins.listToAttrs (map (e: { inherit (e) name value; })
+    (sysEval { contribs.repo = { enable = true; type = "tokenproxy";
+      tokenproxy = { url = "https://repo.example.com"; credential.kind = "none"; } // tp; }; })
+      .config.kubernetes.resources.deployments.agent-broker.spec.template.spec.containers.agent-broker.env);
+  tokenproxyCredOf = cred:
+    let
+      env = (sysEval { contribs.repo = { enable = true; type = "tokenproxy";
+        tokenproxy = { url = "https://repo.example.com"; credential = cred; }; }; })
+        .config.kubernetes.resources.deployments.agent-broker.spec.template.spec.containers.agent-broker.env;
+      providers = builtins.head (builtins.filter (e: e.name == "TOKENPROXY_PROVIDERS") env);
+    in (builtins.fromJSON providers.value).repo.credential;
   tokenproxyRenders = policy: (builtins.tryEval (builtins.deepSeq (sysEval { contribs.repo = { enable = true; type = "tokenproxy";
       tokenproxy = { url = "https://repo.example.com"; credential.kind = "none"; } // policy; }; })
       .config.kubernetes.resources.deployments.agent-broker.spec true)).success;
@@ -1637,6 +1669,11 @@ let
   # Slack, GitHub and GitLab ship layers but enable none, so by default nothing changes.
   slackDoc = e: builtins.fromJSON e.config.kubernetes.resources.configMaps.scooter-permissions-slack.data."slack.json";
   shippedPermProblems =
+    # Snowflake is read-only by default; its tests load this same document.
+    (let d = builtins.fromJSON (res.configMaps.scooter-permissions-snowflake.data."snowflake.json" or "null"); in
+      if d == builtins.fromJSON (builtins.readFile ../contrib/snowflake/tests/permissions.json) then [ ]
+      else [ "snowflake's read-only permissions differ from contrib/snowflake/tests/permissions.json: ${builtins.toJSON d}" ])
+    ++
     (if res.configMaps ? scooter-permissions-slack then [ "slack enforces permissions with no layer chosen" ] else [ ])
     ++ (let d = slackDoc (sysEval { contribs.slack.permissions = {
           profile = [ "standard" "tools-only" ];
@@ -1678,10 +1715,11 @@ let
           unclassified = "deny";
         } then [ ] else [ "scooter-permissions-billing is not the folded billing permissions: ${builtins.toJSON permDoc}" ])
     ++ (if builtins.any (v: v.name == "scooter-permissions" && v.projected.sources == [
-              { configMap.name = "scooter-permissions-billing"; } { configMap.name = "scooter-permissions-k8s"; } ])
+              { configMap.name = "scooter-permissions-airflow"; } { configMap.name = "scooter-permissions-billing"; }
+              { configMap.name = "scooter-permissions-k8s"; } { configMap.name = "scooter-permissions-snowflake"; } ])
           (res.deployments.agent-broker.spec.template.spec.volumes or [ ])
           && builtins.any (m: m.name == "scooter-permissions" && m.mountPath == "/etc/scooter/permissions") (brokerCtr.volumeMounts or [ ])
-        then [ ] else [ "broker does not mount scooter-permissions-billing and -k8s at /etc/scooter/permissions" ])
+        then [ ] else [ "broker does not mount scooter-permissions-airflow, -billing, -k8s and -snowflake at /etc/scooter/permissions" ])
     # Exact beats glob within a layer; a later layer beats both; `via` survives.
     ++ (let d = permDocOf (permWith { capabilities = permCaps; profile = [
             { rules = { "read.*" = "deny"; "read.a" = "allow"; "*" = "allow"; }; }
@@ -1716,11 +1754,12 @@ let
           && e.config.scooter.approvals.permissions.grantsPrefix == "/permissions/grants"
           && (!e.config.scooter.broker.fga.enable || fga ? permission)
         then [ ] else [ "permissions ask: ${builtins.toJSON d} ${builtins.toJSON e.config.scooter.approvals}" ])
-    # The example's k8s clusters ask; without them nothing does.
-    ++ (if (sysEval { contribs.k8s = { clusters = nixpkgsLib.mkForce { }; permissions.rules = nixpkgsLib.mkForce { }; }; })
+    # The example's k8s clusters, Snowflake's role switch and Airflow ask; without them nothing does.
+    ++ (if (sysEval { contribs.k8s = { clusters = nixpkgsLib.mkForce { }; permissions.rules = nixpkgsLib.mkForce { }; };
+                      contribs.snowflake.enable = nixpkgsLib.mkForce false; contribs.airflow.enable = nixpkgsLib.mkForce false; })
           .config.scooter.approvals ? permissions then [ "the approval route for ask appears with no ask rule" ] else [ ])
-    ++ (if builtins.filter (e: e.name == "PERMISSIONS") brokerEnv == [ { name = "PERMISSIONS"; value = builtins.toJSON [ "billing" "k8s" ]; } ] then [ ]
-        else [ "broker.env.PERMISSIONS does not list billing and k8s" ])
+    ++ (if builtins.filter (e: e.name == "PERMISSIONS") brokerEnv == [ { name = "PERMISSIONS"; value = builtins.toJSON [ "airflow" "billing" "k8s" "snowflake" ]; } ] then [ ]
+        else [ "broker.env.PERMISSIONS does not list airflow, billing, k8s and snowflake" ])
     # Scope keys and exceptParams reach the broker.
     ++ (let d = permDocOf (permWith { rules.w = "ask"; capabilities.w = { scope = [ "labels" ];
             match = [ { path = "/n/{ns}/**"; exceptParams.dryRun = "All"; } { path = "/m/{ns}"; } ]; }; }); in
@@ -1874,12 +1913,12 @@ let
     ++ (let d = k8sDoc; in
         if d != null
           && builtins.all (id: d.capabilities ? ${id}) (builtins.concatMap
-               (c: map (k: "${c}.${k}") [ "exec" "read" "secrets.helm" "secrets.read" "write" "write.cluster"
+               (c: map (k: "${c}.${k}") [ "exec" "read" "secrets.helm" "secrets.helm.all" "secrets.read" "write" "write.cluster"
                  "deployments.restart" "scale" "configmaps.write" "pods.delete" ])
                [ "eks-prod" "home" "prod-eu" ])
           && d.capabilities."home.exec".scope == [ "labels" "container" "argv" ]
           && (builtins.head d.capabilities."home.write".match).exceptParams == { dryRun = "All"; }
-          && d.rules."home.read" == "allow" && d.rules."home.secrets.helm" == "allow"
+          && d.rules."home.read" == "allow" && d.rules."home.secrets.helm" == "allow" && d.rules."home.secrets.helm.all" == "allow"
           && d.rules."home.exec" == { effect = "ask"; ttl = 3600; via = [ "mcp" ]; }
           && d.rules."home.write.cluster" == { effect = "ask"; ttl = 3600; via = [ "mcp" ]; }
           && d.rules."prod-eu.write" == { effect = "ask"; ttl = 1800; via = [ "mcp" ]; approvers = [ "admin@example.com" ]; }
@@ -2001,6 +2040,10 @@ let
         else [ "handoff spawns did not default to needing approval (HANDOFF_REQUIRE_APPROVAL)" ])
     ++ (if builtins.any (e: e.name == "CONVERSATION_READER_SERVICE_ACCOUNTS" && nixpkgsLib.hasSuffix ":agent-broker" e.value) handoffRouterEnv then [ ]
         else [ "enabling handoff did not add the broker to conversationController.readers" ])
+    # Its private reads ship as a rule a deployment can tighten.
+    ++ (if (builtins.fromJSON (handoffEval.config.kubernetes.resources.configMaps.scooter-permissions-handoff.data."handoff.json" or "{}")).rules.read-private or null
+           == { effect = "allow"; requires = [ "untainted" ]; } then [ ]
+        else [ "handoff's read-private rule did not render as allow, requiring untainted" ])
     ++ (if schedImageOf (sysEval { contribs.handoff.enable = nixpkgsLib.mkForce true; scooter.systemTasks.broker-health.enable = false; }) == publishedSchedImage then [ ]
         else [ "with handoff enabled the scheduler image differs from the published one" ])
     ++ (if (sysEchoTuned.echo-greet.interval_seconds or null) == 14400 then [ ]

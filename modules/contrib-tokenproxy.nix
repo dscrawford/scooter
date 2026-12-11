@@ -5,7 +5,8 @@
 
 let
   dir = "/var/run/scooter/tokenproxy";
-  proxies = lib.filterAttrs (_: c: c.enable && c.type == "tokenproxy") config.contribs;
+  # An empty url leaves it off, so a preset contrib can ship enabled before it is pointed anywhere.
+  proxies = lib.filterAttrs (_: c: c.enable && c.type == "tokenproxy" && c.tokenproxy.url != "") config.contribs;
   withToken = lib.filterAttrs (_: c: c.tokenproxy.credential.kind != "none") proxies;
   volume = name: "tokenproxy-${name}";
   # `readOnly` is shorthand for a methods list; a throw, since kubenix has no `assertions` option.
@@ -21,7 +22,8 @@ in
       { name = "TOKENPROXY_PROVIDERS"; value = builtins.toJSON (lib.mapAttrs (name: c: {
           inherit (c.tokenproxy) url apiPrefixes;
           methods = methodsOf name c.tokenproxy;
-          credential = { inherit (c.tokenproxy.credential) kind headerName; };
+          credential = { inherit (c.tokenproxy.credential) kind headerName; }
+            // lib.optionalAttrs (c.tokenproxy.credential.source != null) { inherit (c.tokenproxy.credential) source; };
         }) proxies); }
       { name = "TOKENPROXY_DIR"; value = dir; }
     ];

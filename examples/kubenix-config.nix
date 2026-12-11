@@ -255,6 +255,7 @@
     };
 
     # Opt in: `enable` defaults false, so a deployment names what it ships.
+    airflow.enable = true;
     atlassian.enable = true;
     aws.enable = true;
     ask-user.enable = true;
@@ -274,6 +275,7 @@
     # Static shares: agents publish bundles the broker serves at /s/<uuid>/.
     shares.enable = true;
     slack.enable = true;
+    snowflake.enable = true;
     spinnaker.enable = true;
     # Per-user commit identity: a Settings tab, filled in once by an agent if empty.
     commits.enable = true;
@@ -361,7 +363,7 @@
       cloudId = "00000000-0000-0000-0000-000000000000";
       # Builds /browse/{KEY} links for issues the agent creates.
       siteUrl = "https://example.atlassian.net";
-      # Turns on /webhooks/jira; needs JIRA_WEBHOOK_SECRET in the webhooks Secret.
+      # /webhooks/jira; the webhooks Secret needs JIRA_WEBHOOK_SECRET, else every delivery 401s.
       jira.webhooksEnabled = true;
       # No OAuth app: auth = "token" with jira/confluence.{siteUrl, tokenSecret},
       # and `email` for Cloud API tokens (see docs/tutorial/contribs.md).
@@ -390,6 +392,11 @@
     # Gate on a session cookie a sign-in helper off the cluster keeps fresh in the
     # `spinnaker-session` Secret (key `cookie`); read-only unless allowWrites.
     spinnaker.gateUrl = "https://spinnaker-gate.example.com";
+
+    snowflake = {
+      account = "https://example.snowflakecomputing.com";
+      role = "ANALYST";
+    };
 
     # Mounts only when url and token both resolve.
     grafana = {
@@ -449,6 +456,9 @@
     # Jenkins behind SSO: read-only unless allowWrites, on a session cookie the
     # deployment keeps signed in off-cluster (Secret jenkins-session, key cookie).
     jenkins.url = "https://jenkins.example.com";
+
+    # Airflow's REST API: reads allowed, writes ask (Secret airflow-token, key token).
+    airflow.url = "https://airflow.example.com/team";
 
     # Kanban: new boards' stages, and when stale cards get reminders.
     kanban = {

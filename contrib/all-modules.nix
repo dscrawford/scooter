@@ -7,6 +7,7 @@
     ./spec.nix
 
     ./apikeys/contrib.nix
+    ./airflow/contrib.nix
     ./airtable/contrib.nix
     ./ask-user/contrib.nix
     ./atlassian/contrib.nix
@@ -40,6 +41,7 @@
     ./shares/contrib.nix
     ./skills/contrib.nix
     ./slack/contrib.nix
+    ./snowflake/contrib.nix
     ./spinnaker/contrib.nix
     ./ssh/contrib.nix
     ./web-review/contrib.nix

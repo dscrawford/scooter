@@ -141,6 +141,19 @@ async def test_a_private_conversation_with_another_author_cannot_spawn(router, l
     assert r.is_error and "didn't write" in r.text and router.spawns == []
 
 
+async def test_a_sealed_conversation_cannot_spawn(router, links):
+    router.add("src", visibility="private", sealed=True)
+    r = await handoff_spawn(brief="go", ctx=ctx("src"))
+    assert r.is_error and "sealed" in r.text and router.spawns == []
+
+
+async def test_a_sealed_conversation_is_never_searched_or_read(router, links):
+    router.add("here", visibility="private")
+    router.add("vault", visibility="private", sealed=True, messages=[("user", "router 503")])
+    assert (await handoff_search(query="router 503", ctx=ctx("here"))).text == "No conversation matches."
+    assert (await handoff_read(conversation_id="vault", ctx=ctx("here"))).is_error
+
+
 async def test_spawn_refuses_an_unknown_source(router, links):
     r = await handoff_spawn(brief="go", ctx=ctx("nowhere"))
     assert r.is_error and router.spawns == []
@@ -151,3 +164,37 @@ async def test_spawn_without_approval_files_at_once(router, links):
     r = await handoff_spawn(brief="go", folder="f-design", ctx=ctx("src"))
     assert not r.is_error, r.text
     assert json.loads(r.text)["filed"] is True and router.filed == [("alice", "new-1", "f-design")]
+
+
+def ruled(conversation: str, rule: object, owners) -> ToolContext:
+    """ctx() with handoff's read-private capability under `rule`."""
+    from dataclasses import replace
+
+    from scooter_broker_lib.permissions import Permissions
+
+    perms = Permissions.from_json("handoff", {
+        "capabilities": {"read-private": {}}, "rules": {"read-private": rule},
+    })
+    c = ctx(conversation)
+    return replace(c, provider=replace(c.provider, permissions=replace(perms, owners=owners)))
+
+
+async def test_the_read_private_rule_can_close_private_reads(router, links, owners):
+    router.add("here", visibility="private")
+    router.add("mine", visibility="private", messages=[("user", "q")])
+    r = await handoff_read(conversation_id="mine", ctx=ruled("here", "deny", owners))
+    assert r.is_error and "handoff:read-private is denied" in r.text
+
+
+async def test_the_shipped_rule_reads_from_an_untainted_private_conversation(router, links, owners):
+    router.add("here", visibility="private")
+    router.add("mine", visibility="private", messages=[("user", "q")])
+    rule = {"effect": "allow", "requires": ["untainted"]}
+    assert not (await handoff_read(conversation_id="mine", ctx=ruled("here", rule, owners))).is_error
+
+
+async def test_no_rule_loosens_private_reads_below_untainted(router, links, owners):
+    router.add("here")
+    router.add("mine", visibility="private", messages=[("user", "q")])
+    r = await handoff_read(conversation_id="mine", ctx=ruled("here", "allow", owners))
+    assert r.is_error and "nobody but its owner" in r.text

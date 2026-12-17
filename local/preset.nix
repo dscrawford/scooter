@@ -280,6 +280,9 @@ in
             mkDefault "${config.scooter.namespace}-local-identity@kubernetescrd";
         };
 
+        # scooter-local gives the k3d node crun.
+        sandboxRuntimeClass = mkDefault "crun";
+
         # One of everything.
         replicas = mkDefault 1;
         statelessReplicas = mkDefault 1;
@@ -412,6 +415,9 @@ in
       handoff.enable = mkDefault true;
       kanban.enable = mkDefault true;
       personalization.enable = mkDefault true;
+      selfconfig.enable = mkDefault true;
+      settings.enable = mkDefault true;
+      tour.enable = mkDefault true;
       shares.enable = mkDefault true;
       skills.enable = mkDefault true;
     };

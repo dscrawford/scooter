@@ -1,3 +1,4 @@
+// contribs: github
 /**
  * Tier 3 E2E for the github contrib's settings tab: one linked account per connection
  * (the root and each profile with userAuth), each on its own /user/<connection>/ routes.
@@ -7,7 +8,7 @@
 import { type Page, type Route } from "@playwright/test";
 import { test, expect } from "./fixtures.js";
 
-const TAB = { contrib: "github", label: "GitHub", order: 55, entry: "github/ui/SettingsTab.tsx" };
+const TAB = { contrib: "github", label: "GitHub", section: "integrations", order: 55, entry: "github/ui/SettingsTab.tsx" };
 
 async function serveTab(page: Page) {
   await page.route("**/contrib/manifest.json", (route) =>

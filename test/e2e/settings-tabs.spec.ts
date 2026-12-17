@@ -18,19 +18,19 @@ async function openTabs(page: Page) {
 }
 
 const TABS = [
-  { id: "tasks", label: "Scheduled Tasks" },
+  { id: "appearance", label: "Theme" },
   { id: "skills", label: "Skills" },
+  { id: "tasks", label: "Scheduled Tasks" },
   { id: "claude", label: "Bring Your Own Claude" },
-  { id: "appearance", label: "Appearance" },
 ];
 
 test.describe("settings page tabs", () => {
   // The round-trip test opens with a completeTurn, which on the full target funds a sandbox boot.
   test.setTimeout(120_000);
 
-  test("the header toggle opens /settings and shows every tab", async ({ chat, page }) => {
+  test("the sidebar link opens /settings and shows every tab", async ({ chat, page }) => {
     await chat.open();
-    await page.locator('[data-testid="settings-toggle"]').click();
+    await page.locator('[data-testid="nav-settings"]').click();
     await expect(page.locator('[data-testid="settings-page"]')).toBeVisible({ timeout: 20_000 });
 
     // A real URL, matched on pathname because the chat's ?thread= deep-link is preserved
@@ -40,12 +40,16 @@ test.describe("settings page tabs", () => {
     for (const t of TABS) {
       await expect(page.locator(`[data-testid="settings-tab-${t.id}"]`), t.id).toHaveText(t.label);
     }
+    // Each built-in sits under its section's heading.
+    await expect(page.locator('[data-testid="settings-section-appearance"] [data-testid="settings-tab-appearance"]')).toBeVisible();
+    await expect(page.locator('[data-testid="settings-section-sandbox"] [data-testid="settings-tab-tasks"]')).toBeVisible();
+    await expect(page.locator('[data-testid="settings-section-integrations"] [data-testid="settings-tab-claude"]')).toBeVisible();
     assertConsistent(await snapshot(page), "settings opened");
   });
 
   test("clicking a tab shows ONLY that panel and updates the URL", async ({ chat, page }) => {
     await chat.open();
-    await page.locator('[data-testid="settings-toggle"]').click();
+    await page.locator('[data-testid="nav-settings"]').click();
     await expect(page.locator('[data-testid="settings-page"]')).toBeVisible({ timeout: 20_000 });
     await openTabs(page);
 
@@ -75,20 +79,20 @@ test.describe("settings page tabs", () => {
     await page.goto("/settings/no-such-tab");
     await expect(page.locator('[data-testid="settings-page"]')).toBeVisible({ timeout: 20_000 });
     await openTabs(page);
-    await expect(page.locator('[data-testid="settings-tab-tasks"]')).toHaveAttribute("aria-selected", "true");
+    await expect(page.locator('[data-testid="settings-tab-appearance"]')).toHaveAttribute("aria-selected", "true");
   });
 
   test("browser BACK and FORWARD move between tabs, then back to chat", async ({ chat, page }) => {
     await chat.open();
-    await page.locator('[data-testid="settings-toggle"]').click();
+    await page.locator('[data-testid="nav-settings"]').click();
     await expect(page.locator('[data-testid="settings-page"]')).toBeVisible({ timeout: 20_000 });
     await openTabs(page);
     await page.locator('[data-testid="settings-tab-claude"]').click();
     await page.waitForURL((u) => u.pathname === "/settings/claude", { timeout: 20_000 });
 
     await page.goBack();
-    await page.waitForURL((u) => u.pathname === "/settings/tasks", { timeout: 20_000 });
-    await expect(page.locator('[data-testid="settings-tab-tasks"]')).toHaveAttribute("aria-selected", "true");
+    await page.waitForURL((u) => u.pathname === "/settings/appearance", { timeout: 20_000 });
+    await expect(page.locator('[data-testid="settings-tab-appearance"]')).toHaveAttribute("aria-selected", "true");
 
     await page.goForward();
     await page.waitForURL((u) => u.pathname === "/settings/claude", { timeout: 20_000 });
@@ -115,14 +119,17 @@ test.describe("settings page tabs", () => {
     expect(text, "a JSON parser error must never reach the user").not.toMatch(/Unexpected token|not valid JSON/i);
   });
 
-  test("the Admin Area is hidden from anyone not in the admin role", async ({ chat, page }) => {
+  test("Users and Roles is hidden from anyone not in the admin role", async ({ chat, page }) => {
     await chat.open();
     await page.goto("/settings/admin");
     await expect(page.locator('[data-testid="settings-page"]')).toBeVisible({ timeout: 20_000 });
     await openTabs(page);
     await expect(page.locator('[data-testid="settings-tab-tasks"]')).toBeVisible();
-    await expect(page.locator('[data-testid="settings-tab-admin"]')).toHaveCount(0);
-    await expect(page.locator('[data-testid="admin-area"]')).toHaveCount(0);
+    // /settings/admin opens Roles, which non-admins cannot see.
+    await expect(page.locator('[data-testid="settings-tab-users"]')).toHaveCount(0);
+    await expect(page.locator('[data-testid="settings-tab-roles"]')).toHaveCount(0);
+    await expect(page.locator('[data-testid="roles-section"]')).toHaveCount(0);
+    await expect(page.locator('[data-testid="settings-tab-appearance"]')).toHaveAttribute("aria-selected", "true");
   });
 
   test("leaving settings returns to chat with the app still consistent", async ({ chat, page }) => {
@@ -132,7 +139,7 @@ test.describe("settings page tabs", () => {
     await chat.completeTurn("a turn before visiting settings");
     const before = await snapshot(page);
 
-    await page.locator('[data-testid="settings-toggle"]').click();
+    await page.locator('[data-testid="nav-settings"]').click();
     await expect(page.locator('[data-testid="settings-page"]')).toBeVisible({ timeout: 20_000 });
     await page.locator('[data-testid="settings-back"]').click();
 

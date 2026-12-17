@@ -37,13 +37,18 @@
     ./marimo/contrib.nix
     ./math/contrib.nix
     ./mcpservers/contrib.nix
+    ./otterwiki/contrib.nix
     ./personalization/contrib.nix
+    ./recipe/contrib.nix
+    ./selfconfig/contrib.nix
+    ./settings/contrib.nix
     ./shares/contrib.nix
     ./skills/contrib.nix
     ./slack/contrib.nix
     ./snowflake/contrib.nix
     ./spinnaker/contrib.nix
     ./ssh/contrib.nix
+    ./tour/contrib.nix
     ./web-review/contrib.nix
   ];
 }

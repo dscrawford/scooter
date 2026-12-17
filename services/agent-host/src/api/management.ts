@@ -9,7 +9,8 @@ import { randomUUID } from "node:crypto";
 import { posix } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
-import { createRouter, type JsonResult, type Router, type ResolveUser } from "../http/router.js";
+import { createRouter, type Ctx, type JsonResult, type Router, type ResolveUser } from "../http/router.js";
+import { decidable, readInbox, type InboxDeps } from "../session/approvalInbox.js";
 import type { SessionManager, Conversation } from "../session/manager.js";
 import type { ConversationStore, ChecksummedEvent, ConversationLink } from "../session/manager.js";
 import { PLACEHOLDER_TITLE, prefixedPlaceholder, sandboxKey } from "../session/manager.js";
@@ -51,6 +52,7 @@ import { EMPTY_CHECKSUM, chainAll } from "../agui/integrity.js";
 import { DERIVED_SOURCES, HUMAN_TRIGGER_SOURCES, USER_RELAY_SOURCES } from "../acp/remoteAgentRegistry.js";
 import type { HookDef } from "../hooks/types.js";
 import type { UserHookSettingsStore } from "../hooks/userHookSettingsStore.js";
+import { UserHookError, validateUserHookInput, type UserHook, type UserHookInput, type UserHookStore } from "../hooks/userHookStore.js";
 import { BUILTIN_THEME_ID, isThemeId, loadDefaultThemeId, loadThemes } from "../theme/themes.js";
 import { isThemeMode, type UserTheme, type UserThemeStore } from "../theme/userThemeStore.js";
 import { ADMIN_ROLE, isAddableMember, normalizeMember, type RoleDirectory, type RoleMemberStore } from "../auth/roles.js";
@@ -159,6 +161,11 @@ export interface CanApproveAnswer {
   reason?: CanApproveReason;
 }
 
+/** The signed-in user as the broker's approver. */
+function approverOf(ctx: Ctx): ApproverIdentity {
+  return { id: ctx.user.id, email: ctx.user.email, name: ctx.user.name, assertion: userAssertionOf(ctx.req) };
+}
+
 /** Map a broker's snake_case can-approve body to the host's answer. */
 export function canApproveFromBroker(body: unknown): CanApproveAnswer {
   const j = (body ?? {}) as { can_approve?: unknown; pending?: unknown; reason?: unknown };
@@ -186,7 +193,11 @@ export interface ManagementDeps {
     requestId: string,
     optionId: string,
     approver: ApproverIdentity,
+    /** The card's answer data, relayed to the verb. */
+    result?: Record<string, unknown>,
   ) => Promise<void>;
+  /** Write a summary for a request raised without one; fire and forget. */
+  describeApproval?: (conversationId: string, contrib: string, requestId: string) => Promise<unknown>;
   /** Whether `approver` (the viewing user) may act on this request, and whether it is still pending; fails closed broker-side and defaults to allowed when unwired. */
   canApproveRequest?: (
     sessionId: string,
@@ -263,7 +274,7 @@ export interface ManagementDeps {
   brokerCaller?: (req: IncomingMessage) => Promise<boolean>;
   /** `scooter.roles` and the DB additions; absent, nobody is admin. */
   roles?: RoleDirectory;
-  /** Where admins add role members; absent, the Admin Area lists roles read-only. */
+  /** Where admins add role members; absent, the Roles tab lists roles read-only. */
   roleMembers?: RoleMemberStore;
   /** Tell the broker role members changed, so OpenFGA catches up now. */
   onRolesChanged?: () => Promise<void>;
@@ -275,12 +286,16 @@ export interface ManagementDeps {
   scheduler?: SchedulerClient;
   /** Owner lookup for task targets; absent refuses any target. */
   conversationOwner?: ConversationOwnerLookup;
+  /** The Needs attention page's broker lists; absent means the page is empty. */
+  approvalInbox?: InboxDeps;
   /** Personal-skills store for the settings page's CRUD, always scoped to the caller; absent (no agent_host DSN) means the routes report it unconfigured. */
   userSkills?: UserSkillStore;
   /** The deployment's hooks, listed on the settings page. */
   hooks?: readonly HookDef[];
   /** Per-user hook opt-outs; absent makes the toggles read-only. */
   userHookSettings?: UserHookSettingsStore;
+  /** Each user's own hooks; absent means nobody has any. */
+  userHookStore?: UserHookStore;
   /** The scooter.ui.themes mount; absent means only the built-in. */
   themesDir?: string;
   /** Per-user theme choices; absent leaves it to each browser. */
@@ -335,6 +350,8 @@ export interface ApprovalRequest {
   kind?: string;
   /** The full request for that card; opaque here. */
   data?: unknown;
+  /** What the agent was doing, for approvers who cannot open the conversation. */
+  summary?: string;
 }
 
 /** Where a contrib's approval verbs live on the broker, from APPROVAL_CONTRIBS_JSON. */
@@ -345,6 +362,8 @@ export interface ApprovalContrib {
   pendingPath?: string | null;
   /** Where the contrib's standing grants live; null means its approvals leave none. */
   grantsPrefix?: string | null;
+  /** Where to list one person's pending requests across conversations; null leaves them off the Needs attention page. */
+  inboxPath?: string | null;
 }
 
 /** The default verbs, the pair the UI's gating (`gatedOption` in the contrib manifest) understands. */
@@ -433,7 +452,7 @@ export function raiseApprovalInterrupt(
       requestId: req.request_id,
       ...(req.kind ? { kind: req.kind, data: req.data } : {}),
     },
-    onAnswer: (optionId, approver) => {
+    onAnswer: (optionId, approver, result) => {
       // The approver is the human who answered; the conversation-id fallback exists only
       // for anonymous deployments where there is no human to name.
       const approverIdentity = approver ?? { id: conversationId };
@@ -449,7 +468,7 @@ export function raiseApprovalInterrupt(
       }
       // resolveApproval throws on a dropped answer, and a swallowed rejection would silently
       // lose the user's security decision.
-      void resolveApproval?.(conversationId, contrib, req.request_id, optionId, approverIdentity).catch(
+      void resolveApproval?.(conversationId, contrib, req.request_id, optionId, approverIdentity, result).catch(
         (err) => {
           log.errorWith("approval NOT recorded", err, {
             conversation_id: conversationId,
@@ -676,7 +695,7 @@ export function createManagementApi(deps: ManagementDeps): Router {
     return { json: { configured: true, users } };
   });
 
-  // The Admin Area's roles; Nix members are locked.
+  // The Roles tab's roles; Nix members are locked.
   r.get("/roles", async (ctx) => {
     if (!(await isAdmin(ctx.user))) return forbidden;
     if (!deps.roles) return { status: 501, json: { error: "roles not configured" } };
@@ -1375,6 +1394,33 @@ export function createManagementApi(deps: ManagementDeps): Router {
     return { json: { answered: true } };
   });
 
+  // The Needs attention page: requests across conversations, so no per-conversation access check;
+  // the broker lists only what this user owns or may decide.
+  r.get("/approval-inbox", async (ctx) => {
+    if (ctx.user.anonymous) return { status: 403, json: { error: "sign in to see your approvals" } };
+    if (!deps.approvalInbox) return { json: { requests: [], unavailable: [] } };
+    return { json: await readInbox(deps.approvalInbox, approverOf(ctx)) };
+  });
+
+  r.post("/approval-inbox/:contrib/:requestId", async (ctx) => {
+    if (ctx.user.anonymous) return { status: 403, json: { error: "sign in to answer approvals" } };
+    if (!deps.approvalInbox) return { status: 404, json: { error: "no approvals inbox" } };
+    const body = await ctx.body<{ optionId?: unknown; result?: unknown }>();
+    if (typeof body.optionId !== "string" || !body.optionId) return { status: 400, json: { error: "optionId required" } };
+    const approver = approverOf(ctx);
+    const found = await decidable(deps.approvalInbox, approver, ctx.params.contrib, ctx.params.requestId);
+    if (!("entry" in found)) return { status: found.status, json: { error: found.error } };
+    const payload = { optionId: body.optionId, ...(body.result !== undefined ? { result: body.result } : {}) };
+    // The card's interrupt id is its request id, so this closes it in the conversation too.
+    const outcome = await deps.answerInterrupt(
+      found.entry.conversation!.id as SessionId,
+      { interruptId: ctx.params.requestId, status: "resolved", payload },
+      approver,
+    );
+    if (!outcome.ok) return { status: 409, json: { error: outcome.reason ?? "no longer awaiting an answer" } };
+    return { json: { answered: true } };
+  });
+
   // Whether the current viewer may act on this request, per viewer since one interrupt is
   // seen by many users; anonymous users can never approve.
   r.get("/conversations/:id/approvals/:contrib/:requestId/can-approve", async (ctx) => {
@@ -1726,6 +1772,7 @@ export function createManagementApi(deps: ManagementDeps): Router {
       request_id?: string;
       message?: string;
       options?: Array<{ optionId: string; name: string; kind: string }>;
+      summary?: string;
     }>();
     if (!body.request_id) return { status: 400, json: { error: "request_id required" } };
     // The broker sends the sandbox key, not always the id.
@@ -1752,6 +1799,8 @@ export function createManagementApi(deps: ManagementDeps): Router {
     if (!bridge) return { status: 503, json: { error: "could not activate conversation to raise the approval" } };
 
     raiseApprovalInterrupt(bridge, conv.id, ctx.params.contrib, body as ApprovalRequest, deps.resolveApproval);
+    // The Needs attention page shows approvers who can't open this conversation only the summary.
+    if (!body.summary) void deps.describeApproval?.(conv.id, ctx.params.contrib, body.request_id);
     return { status: 202, json: { ok: true } };
   });
 
@@ -1905,21 +1954,157 @@ export function createManagementApi(deps: ManagementDeps): Router {
     return gone ? { status: 204, json: null } : { status: 404, json: { error: "not found" } };
   });
 
+  // --- Personal skills for the broker's selfconfig contrib ------------------------
+  // Service-only: the broker writes once the owner approved.
+  const ownerParam = (ctx: { query: URLSearchParams }) => (ctx.query.get("owner") ?? "").trim();
+  const noOwner = { status: 400, json: { error: "owner is required" } };
+
+  r.get("/internal/user-skills", async (ctx) => {
+    if (!(await fromService(ctx.req))) return serviceOnly;
+    if (!userSkills) return noSkillStore;
+    const owner = ownerParam(ctx);
+    if (!owner) return noOwner;
+    const skills = await userSkills.list(owner);
+    return { json: { skills: skills.map(skillView), builtinNames: deps.builtinSkillNames?.() ?? [] } };
+  });
+
+  r.on("PUT", "/internal/user-skills/:name", async (ctx) =>
+    skillWrite(async () => {
+      if (!(await fromService(ctx.req))) return serviceOnly;
+      if (!userSkills) return noSkillStore;
+      const owner = ownerParam(ctx);
+      if (!owner) return noOwner;
+      const body = await ctx.body<{ description?: string; body?: string }>();
+      const input = { name: ctx.params.name, description: (body.description ?? "").trim(), body: body.body ?? "" };
+      const existing = (await userSkills.list(owner)).find((s) => s.name === input.name);
+      if (!existing) return { status: 201, json: skillView(await userSkills.create(owner, input)) };
+      const updated = await userSkills.patch(owner, existing.id, input);
+      return updated ? { json: skillView(updated) } : { status: 404, json: { error: "not found" } };
+    }),
+  );
+
+  r.del("/internal/user-skills/:name", async (ctx) => {
+    if (!(await fromService(ctx.req))) return serviceOnly;
+    if (!userSkills) return noSkillStore;
+    const owner = ownerParam(ctx);
+    if (!owner) return noOwner;
+    const existing = (await userSkills.list(owner)).find((s) => s.name === ctx.params.name);
+    const gone = existing ? await userSkills.remove(owner, existing.id) : false;
+    return gone ? { status: 204, json: null } : { status: 404, json: { error: "not found" } };
+  });
+
   // --- Hooks (UI settings page) ---------------------------------------------------
-  r.get("/user-hooks", async (ctx) => {
-    const choices = deps.userHookSettings ? await deps.userHookSettings.list(skillOwner(ctx)) : new Map<string, boolean>();
+  const deployedIds = () => new Set((deps.hooks ?? []).map((h) => h.id));
+  /** The deployment's hooks with one owner's on/off, and that owner's own. */
+  const hookListing = async (owner: string) => {
+    const choices = deps.userHookSettings ? await deps.userHookSettings.list(owner) : new Map<string, boolean>();
+    const deployed = deps.hooks ?? [];
+    const taken = deployedIds();
     return {
-      json: {
-        configurable: deps.userHookSettings !== undefined,
-        hooks: (deps.hooks ?? []).map((h) => ({
-          id: h.id,
-          event: h.event,
-          description: h.description,
-          userCanDisable: h.userCanDisable,
-          enabled: !h.userCanDisable || (choices.get(h.id) ?? true),
-        })),
-      },
+      configurable: deps.userHookSettings !== undefined,
+      ownConfigurable: deps.userHookStore !== undefined,
+      hooks: deployed.map((h) => ({
+        id: h.id,
+        event: h.event,
+        description: h.description,
+        userCanDisable: h.userCanDisable,
+        enabled: !h.userCanDisable || (choices.get(h.id) ?? true),
+      })),
+      mine: deps.userHookStore ? (await deps.userHookStore.list(owner)).map((h) => ownHookView(h, taken)) : [],
     };
+  };
+  const ownHookView = (h: UserHook, taken: ReadonlySet<string>) => ({
+    name: h.name,
+    description: h.description,
+    event: h.event,
+    matcher: h.matcher,
+    command: h.command,
+    timeoutSec: h.timeoutSec,
+    enabled: h.enabled,
+    // A same-named deployment hook runs instead.
+    shadowed: taken.has(h.name),
+    createdAt: h.createdAt,
+    updatedAt: h.updatedAt,
+  });
+  /** Store validation errors become 400s with its message. */
+  const hookWrite = async (fn: () => Promise<JsonResult>): Promise<JsonResult> => {
+    try {
+      return await fn();
+    } catch (e) {
+      if (e instanceof UserHookError) return { status: 400, json: { error: e.message } };
+      throw e;
+    }
+  };
+  const noHookStore = { status: 501, json: { error: "user hooks need a database" } };
+  /** The editable fields of a user hook, from a JSON body. */
+  const hookFields = (b: Record<string, unknown>): Partial<Omit<UserHookInput, "name">> => ({
+    ...(b.description === undefined ? {} : { description: b.description as string }),
+    ...(b.event === undefined ? {} : { event: b.event as string }),
+    ...(b.matcher === undefined ? {} : { matcher: b.matcher as string }),
+    ...(b.command === undefined ? {} : { command: b.command as string }),
+    ...(b.timeoutSec === undefined ? {} : { timeoutSec: b.timeoutSec as number }),
+    ...(typeof b.enabled === "boolean" ? { enabled: b.enabled } : {}),
+  });
+
+  r.get("/user-hooks", async (ctx) => ({ json: await hookListing(skillOwner(ctx)) }));
+
+  r.patch("/user-hooks/mine/:name", (ctx) =>
+    hookWrite(async () => {
+      if (!deps.userHookStore) return noHookStore;
+      const updated = await deps.userHookStore.patch(skillOwner(ctx), ctx.params.name, hookFields(await ctx.body()));
+      return updated ? { json: ownHookView(updated, deployedIds()) } : { status: 404, json: { error: "not found" } };
+    }),
+  );
+
+  r.del("/user-hooks/mine/:name", async (ctx) => {
+    if (!deps.userHookStore) return noHookStore;
+    const gone = await deps.userHookStore.remove(skillOwner(ctx), ctx.params.name);
+    return gone ? { status: 204, json: null } : { status: 404, json: { error: "not found" } };
+  });
+
+  // contrib/selfconfig writes approved proposals here.
+  const internalOwner = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : null);
+
+  r.get("/internal/user-hooks", async (ctx) => {
+    if (!(await fromService(ctx.req))) return serviceOnly;
+    const owner = internalOwner(ctx.query.get("owner"));
+    return owner ? { json: await hookListing(owner) } : noOwner;
+  });
+
+  // `dryRun` validates and returns the hook it would replace.
+  r.post("/internal/user-hooks", (ctx) =>
+    hookWrite(async () => {
+      if (!(await fromService(ctx.req))) return serviceOnly;
+      if (!deps.userHookStore) return noHookStore;
+      const b = await ctx.body<Record<string, unknown>>();
+      const owner = internalOwner(b.owner);
+      if (!owner) return noOwner;
+      const input = { name: b.name as string, description: "", command: "", event: "", ...hookFields(b) } as UserHookInput;
+      const validation = validateUserHookInput(input);
+      if (typeof validation === "string") return { status: 400, json: { error: validation } };
+      const previous = await deps.userHookStore.get(owner, validation.name);
+      const taken = deployedIds();
+      if (b.dryRun === true) {
+        return {
+          json: {
+            hook: validation,
+            previous: previous ? ownHookView(previous, taken) : null,
+            shadowed: taken.has(validation.name),
+          },
+        };
+      }
+      const saved = await deps.userHookStore.put(owner, { ...input, enabled: true });
+      return { status: previous ? 200 : 201, json: ownHookView(saved, taken) };
+    }),
+  );
+
+  r.del("/internal/user-hooks/:name", async (ctx) => {
+    if (!(await fromService(ctx.req))) return serviceOnly;
+    if (!deps.userHookStore) return noHookStore;
+    const owner = internalOwner(ctx.query.get("owner"));
+    if (!owner) return noOwner;
+    const gone = await deps.userHookStore.remove(owner, ctx.params.name);
+    return gone ? { status: 204, json: null } : { status: 404, json: { error: "not found" } };
   });
 
   r.patch("/user-hooks/:id", async (ctx) => {

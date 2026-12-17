@@ -80,7 +80,8 @@ in
         linkView.entry = "ui/LinkView.tsx";
         settingsTabs = lib.mkIf config.userAuth.enable [{
           label = "GitLab";
-          order = 56;
+          section = "integrations";
+          order = 20;
           entry = "ui/SettingsTab.tsx";
           api = true;
         }];
@@ -89,6 +90,13 @@ in
           action = "commented on GitLab";
           titles = [ "Comment on the GitLab MR" ];
         };
+      };
+
+      onboarding.steps.link-gitlab = lib.mkIf config.userAuth.enable {
+        title = "Link your GitLab account";
+        why = "So in your private conversations the agent opens merge requests and comments as you, not as a bot.";
+        order = 21;
+        settingsTab = "gitlab";
       };
 
       # Its own database (contrib_gitlab) for linked user accounts.

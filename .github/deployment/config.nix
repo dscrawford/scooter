@@ -38,13 +38,17 @@
     kanban.enable = true;
     marimo.enable = true;
     mcpservers.enable = true;
+    otterwiki.enable = true;
     personalization.enable = true;
     shares.enable = true;
     skills.enable = true;
     slack.enable = true;
     snowflake.enable = true;
     spinnaker.enable = true;
+    selfconfig.enable = true;
+    settings.enable = true;
     ssh.enable = true;
+    tour.enable = true;
     apikeys.enable = true;
     web-review.enable = true;
     # echo ships nowhere; CI builds it via withModules.

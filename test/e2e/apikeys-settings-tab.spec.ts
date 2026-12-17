@@ -1,3 +1,4 @@
+// contribs: apikeys
 /**
  * Tier 3 E2E for the apikeys contrib's settings tab: a new key is shown once, then
  * listed without its secret, and revoked. The fast stack runs no broker, so the
@@ -7,7 +8,7 @@
 import { type Page, type Route } from "@playwright/test";
 import { test, expect } from "./fixtures.js";
 
-const TAB = { contrib: "apikeys", label: "API keys", order: 60, entry: "apikeys/ui/SettingsTab.tsx" };
+const TAB = { contrib: "apikeys", label: "API keys", section: "identity", order: 60, entry: "apikeys/ui/SettingsTab.tsx" };
 const SECRET = "sct_abcdefghijkl_" + "S".repeat(43);
 
 async function serveTab(page: Page) {

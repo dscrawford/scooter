@@ -327,6 +327,14 @@ export class UnknownConversationError extends Error {
   }
 }
 
+/** Another pod hosts the conversation, so this pod must not run it. */
+export class HostedElsewhereError extends Error {
+  constructor(readonly conversationId: string) {
+    super(`conversation ${conversationId} is hosted by another agent-host; send it again`);
+    this.name = "HostedElsewhereError";
+  }
+}
+
 export type ConversationStatus = "running" | "suspended" | "ended";
 
 export interface Conversation {
@@ -389,6 +397,8 @@ export interface SessionManager {
    *  intent) or resume-nudging it; owner-fenced by callers, one reconciliation in flight per
    *  conversation. */
   reconcileDanglingRun(id: SessionId, expectedGen?: number): Promise<void>;
+  /** Whether the row confirms another pod hosts `id`. */
+  hostedElsewhere(id: SessionId): Promise<boolean>;
   /** Cancel and drop this pod's bridge for a conversation it lost. */
   relinquish(id: SessionId): Promise<void>;
   /** A write was fenced: cancel and drop this pod's bridge, whatever the cache says. */
@@ -450,8 +460,9 @@ export interface SessionManager {
   list(): Conversation[];
   /** Set the title from the agent's <title> marker and return the persist promise; a no-op once the
    *  conversation is named, which `force` (a deliberate rename through set_conversation_title)
-   *  overrides — a user rename locks the title against both. */
-  setTitle(id: SessionId, title: string, opts?: { force?: boolean }): Promise<void>;
+   *  overrides, as does `rename` (a later marker) while the agent's own name stands. A user
+   *  rename locks the title against all three. */
+  setTitle(id: SessionId, title: string, opts?: { force?: boolean; rename?: boolean }): Promise<void>;
   /** Pull the router-owned star and title into memory; throws on a failed read. */
   refreshRouterMeta(id: SessionId): Promise<void>;
   /** Set a top-level conversation's visibility and every descendant's (they share its pod);
@@ -548,6 +559,8 @@ interface Entry {
   modelStale?: boolean;
   /** No recorded Sandbox, so a fresh one is no reset. */
   neverProvisioned?: boolean;
+  /** The title the agent last set (in memory), which a later marker may replace. */
+  agentTitle?: string;
 }
 
 // Runs searched for a trigger before reading the whole log.
@@ -1141,9 +1154,21 @@ export function createSessionManager(deps: SessionManagerDeps): SessionManager {
 
   const sameRef = (a: SandboxRef, b: SandboxRef): boolean => a.name === b.name && a.namespace === b.namespace;
 
+  // Fails open when unobserved; re-reads the row before refusing.
+  const hostedElsewhere = async (id: SessionId): Promise<boolean> => {
+    if (ownershipGuard.observedGeneration?.(id) === undefined) return false;
+    if (ownershipGuard.owns?.(id) ?? ownershipGuard.canWrite(id)) return false;
+    return !(await (ownershipGuard.confirmOwns?.(id) ?? Promise.resolve(false)));
+  };
+
   /** Revives only until a bridge accepts prompts, then returns it. */
   const bridgeFor = async (entry: Entry): Promise<SessionBridge | undefined> => {
     if (entry.bridge) return entry.bridge;
+    // The fence would kill a local run and its queue.
+    if (await hostedElsewhere(entry.id)) {
+      log.warn("prompt for a conversation another pod hosts — not reviving it here", { conversation_id: entry.id });
+      throw new HostedElsewhereError(entry.id);
+    }
     const done = api.revive(entry.id);
     const ready = queueable.get(entry.id);
     if (!ready) {
@@ -1723,6 +1748,8 @@ export function createSessionManager(deps: SessionManagerDeps): SessionManager {
       }
     },
 
+    hostedElsewhere,
+
     async relinquish(id) {
       await reviving.get(id)?.catch(() => {});
       if (ownershipGuard.owns?.(id)) return; // reassigned back meanwhile
@@ -2036,9 +2063,12 @@ export function createSessionManager(deps: SessionManagerDeps): SessionManager {
       if (entry.userTitled) return;
       // A conversation is named only once; `force` is the deliberate rename.
       const prefix = placeholderPrefix(entry.title);
-      if (!force && prefix === undefined) return;
+      // A later marker may rename only a name the agent itself gave.
+      const ownRename = opts?.rename === true && entry.agentTitle === entry.title;
+      if (!force && !ownRename && prefix === undefined) return;
       // An unnamed session keeps its creator's prefix, e.g. "vscode: ".
       entry.title = (prefix ?? "") + title;
+      entry.agentTitle = entry.title;
       // The durable write drives the live sidebar: the conversations row's trigger fires NOTIFY and
       // the conversation-router pushes the upsert.
       return saveMeta(entry);

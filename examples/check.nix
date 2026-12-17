@@ -426,6 +426,8 @@ let
   coverageExempt = [
     "conversationController" "postgres" "legacyStateMigration"
     "sandboxRuntimeClass" "sandboxUserNamespace" "workspaceStorageClass" "serviceAccountRoleArn"
+    # the unconfined-sandbox escape hatch, which a reference config must not set
+    "allowUnconfinedSandbox"
     "agentHostImage" "sandboxImage" "uiImage" "defaultSandboxSizeName"
     "db" "dbSpec" "sandboxPod" "approvals"
     # internal output of modules/contrib-db.nix, not a deployer setting
@@ -433,7 +435,7 @@ let
     # internal output of modules/schema-gate.nix
     "schemaGate"
     # internal output of modules/roles.nix
-    "rolesJson"
+    "rolesJson" "unfillableRoles"
     # declared per-service module; a deployer overrides a ref, not the tree
     "images" "imagesContentTag"
     # the build itself; set only to patch a package
@@ -671,6 +673,28 @@ let
     in builtins.concatMap (c: c.env or [ ]) ctrs;
   routerEnvVal = name: let m = builtins.filter (e: e.name == name) routerEnv; in if m == [ ] then "" else (builtins.head m).value;
   # The broker is a folder service by default, so kanban can make boards.
+  # agent-host trusts identity headers only from callers presenting this token.
+  callerAuthProblems =
+    let
+      ns = platform.config.scooter.namespace;
+      hostEnv = builtins.concatMap (c: c.env or [ ])
+        (builtins.attrValues (res.deployments.agent-host.spec.template.spec.containers or { }));
+      hostVal = name: let m = builtins.filter (e: e.name == name) hostEnv; in if m == [ ] then "" else (builtins.head m).value;
+      allowed = nixpkgsLib.splitString "," (hostVal "CALLER_SERVICE_ACCOUNTS");
+      presents = dep:
+        let
+          spec = res.deployments.${dep}.spec.template.spec;
+          auds = builtins.concatMap (v: map (s: s.serviceAccountToken.audience or "") (v.projected.sources or [ ])) (spec.volumes or [ ]);
+          env = builtins.concatMap (c: c.env or [ ]) (builtins.attrValues (spec.containers or { }));
+        in builtins.elem (hostVal "CALLER_TOKEN_AUDIENCE") auds && builtins.any (e: e.name == "CALLER_TOKEN_PATH") env;
+    in
+    nixpkgsLib.optional (hostVal "CALLER_AUTH_MODE" != "log") "agent-host.env.CALLER_AUTH_MODE is not log by default"
+    ++ builtins.concatMap (dep:
+        nixpkgsLib.optional (!(presents dep)) "${dep}: no caller token for agent-host CALLER_TOKEN_AUDIENCE"
+        ++ nixpkgsLib.optional (!(builtins.elem "system:serviceaccount:${ns}:${dep}" allowed)) "agent-host.env.CALLER_SERVICE_ACCOUNTS omits ${dep}")
+      [ "conversation-router" "conversation-controller" ]
+    ++ nixpkgsLib.optional (renders { scooter.deployTools.tokenAudiences = [ "scooter-agent-host-caller" ]; })
+      "deployTools.tokenAudiences with scooter-agent-host-caller rendered, handing every sandbox a caller token";
   folderServiceProblems = if routerEnvVal "FOLDER_SERVICE_ACCOUNTS" == "system:serviceaccount:${platform.config.scooter.namespace}:agent-broker" then [ ]
     else [ "router.env.FOLDER_SERVICE_ACCOUNTS lacks agent-broker, so kanban can't make boards" ];
   albPlatform = evalPlatform {
@@ -756,7 +780,7 @@ let
   optOutPlatform = evalPlatform {
     module = { lib, ... }: {
       imports = [ ./kubenix-config.nix ];
-      scooter.auth = { enforce = false; sessionCheckUrl = lib.mkForce null; };
+      scooter.auth = { enforce = false; sessionCheckUrl = lib.mkForce null; userAssertionSecret = lib.mkForce null; };
     };
   };
   optOutEnv = name:
@@ -778,29 +802,28 @@ let
     ++ (if builtins.elem { name = "AUTH_EMAIL_HEADER"; value = "x-forwarded-email"; } emailRouterEnv then [ ]
         else [ "router.env.AUTH_EMAIL_HEADER missing: an enforcing router would leave a client-sent email header in place" ]);
 
-  # User assertions: off by default, and once on the router mints for webhooks only
-  # and the broker verifies with the same Secret.
+  # Enforce requires assertions; the broker refuses approvers without one.
   uaSecret = "agent-user-assertion-secret";
-  uaPlatform = evalPlatform {
-    module = { ... }: {
-      imports = [ ./kubenix-config.nix ];
-      scooter.auth.userAssertionSecret = uaSecret;
-    };
-  };
-  uaEnv = deployEnv uaPlatform.config.kubernetes.resources;
   uaRef = env: map (e: e.valueFrom.secretKeyRef.name or "") (builtins.filter (e: e.name == "USER_ASSERTION_SECRET") env);
+  uaRequired = env: builtins.filter (e: e.name == "USER_ASSERTION_REQUIRED") env;
   uaProblems =
-    (if uaRef (uaEnv "conversation-router") == [ uaSecret ] then [ ]
+    (if uaRef routerEnv == [ uaSecret ] then [ ]
      else [ "auth.userAssertionSecret did not reach router.env.USER_ASSERTION_SECRET" ])
-    ++ (if uaRef (uaEnv "agent-broker") == [ uaSecret ] then [ ]
+    ++ (if uaRef brokerEnv == [ uaSecret ] then [ ]
         else [ "auth.userAssertionSecret did not reach broker.env.USER_ASSERTION_SECRET: forged approvers pass" ])
-    ++ (if builtins.elem { name = "USER_ASSERTION_SERVICE_ACCOUNTS"; value = "system:serviceaccount:agent-sandbox:agent-webhooks"; } (uaEnv "conversation-router") then [ ]
+    ++ (if builtins.elem { name = "USER_ASSERTION_SERVICE_ACCOUNTS"; value = "system:serviceaccount:agent-sandbox:agent-webhooks"; } routerEnv then [ ]
         else [ "router.env.USER_ASSERTION_SERVICE_ACCOUNTS must name only agent-webhooks" ])
-    ++ (if uaRef routerEnv ++ uaRef brokerEnv == [ ] then [ ]
-        else [ "USER_ASSERTION_SECRET rendered without auth.userAssertionSecret" ])
-    ++ (if renders { scooter.auth = { userAssertionSecret = uaSecret; enforce = nixpkgsLib.mkForce false; }; }
+    ++ (if renders { scooter.auth.userAssertionSecret = nixpkgsLib.mkForce null; }
+        then [ "auth.enforce rendered without userAssertionSecret: nobody could prove who approved" ]
+        else [ ])
+    ++ (if renders { scooter.auth.enforce = nixpkgsLib.mkForce false; }
         then [ "auth.userAssertionSecret rendered without enforce: the broker would refuse every approval" ]
-        else [ ]);
+        else [ ])
+    ++ (if uaRequired brokerEnv == [ ] then [ ]
+        else [ "broker.env.USER_ASSERTION_REQUIRED rendered with auth.enforce: unproven approvers would pass" ])
+    ++ (if uaRequired (optOutEnv "agent-broker") == [ { name = "USER_ASSERTION_REQUIRED"; value = "false"; } ]
+          && uaRef (optOutEnv "agent-broker") == [ ] then [ ]
+        else [ "auth.enforce = false did not render broker.env.USER_ASSERTION_REQUIRED = false: every approval would be refused" ]);
 
   # The shared broker database reaches the broker regardless of which feature wants
   # it: present with aws off, and never declared twice with aws on.
@@ -1502,7 +1525,7 @@ let
     contribs.echo.enable = nixpkgsLib.mkForce true;
     contribs.echo.ui.settingsTabs = nixpkgsLib.mkForce tabs;
   };
-  echoTab = { label = "Echo"; entry = "ui/SettingsTab.tsx"; };
+  echoTab = { label = "Echo"; section = "integrations"; entry = "ui/SettingsTab.tsx"; };
   settingsTabProblems =
     (if (tabsWith { }) ? echo
      then [ "the echo settings tab is in the manifest while echo is disabled — tabs are not gated on the contrib's `enable`" ] else [ ])
@@ -1515,7 +1538,15 @@ let
     ++ (if tabsThrow (echoOn [ (echoTab // { entry = "ui/Missing.tsx"; }) ]) then [ ]
         else [ "a settings tab whose entry does not exist rendered — the UI would show an error card instead of failing the eval" ])
     ++ (if tabsThrow (echoOn [ (echoTab // { id = "echo_Bad"; }) ]) then [ ]
-        else [ "a settings tab id that is not a URL slug rendered" ]);
+        else [ "a settings tab id that is not a URL slug rendered" ])
+    ++ (if tabsThrow (echoOn [ (echoTab // { section = "admin"; }) ]) then [ ]
+        else [ "a contrib settings tab rendered in the admin-only section" ])
+    ++ (if tabsThrow (echoOn [ (echoTab // { parent = "skills"; }) ]) then [ ]
+        else [ "a settings tab with both a section and a parent rendered — the UI would drop it" ])
+    ++ (if tabsThrow (echoOn [ (removeAttrs echoTab [ "section" ]) ]) then [ ]
+        else [ "a settings tab with neither a section nor a parent rendered — it would appear nowhere" ])
+    ++ (if ((tabsWith (echoOn [ ((removeAttrs echoTab [ "section" ]) // { parent = "skills"; }) ])).echo.parent or null) == "skills" then [ ]
+        else [ "a settings tab with parent = \"skills\" did not reach the manifest with that parent" ]);
 
   # The /contrib-api relay: a tab's `api = true` reaches the agent-host as a row in
   # CONTRIB_USER_API_JSON, only while its contrib is enabled, and the broker trusts the
@@ -1574,7 +1605,7 @@ let
         auth.inCluster.clusterRoles = [ "view" "edit" ];
         impersonate = { user = "scooter-k8s"; clusterRoles = [ "view" ]; namespaceRoles.agent-sandbox = [ "edit" ]; };
       };
-      prod-eu.auth.kubeconfig.secret.name = "k8s-prod";
+      prod-eu = { auth.kubeconfig.secret.name = "k8s-prod"; protectedNamespaces = [ "vault-*" ]; };
       eks-prod = {
         auth.eks = { clusterName = "prod"; region = "us-east-1"; roleArn = "arn:aws:iam::123456789012:role/scooter-k8s"; };
       };
@@ -1597,6 +1628,10 @@ let
     in builtins.concatMap (c: c.env or [ ]) ctrs;
   k8sEnv = name: builtins.filter (e: e.name == name) k8sBrokerEnv;
   k8sClusters = builtins.fromJSON ((builtins.head (k8sEnv "K8S_CLUSTERS_JSON" ++ [ { value = "{}"; } ])).value);
+  k8sHostEnv = builtins.concatMap (c: c.env or [ ])
+    (builtins.attrValues (k8sEval.config.kubernetes.resources.deployments.agent-host.spec.template.spec.containers or { }));
+  sensitiveOf = env: let m = builtins.filter (e: e.name == "SENSITIVE_TOOLS_JSON") env;
+    in if m == [ ] then null else builtins.fromJSON (builtins.head m).value;
   # contribs.billing (type = "tokenproxy") reaches the broker as config and a token file.
   tokenproxyCfg = builtins.fromJSON (builtins.head (map (e: e.value)
     (builtins.filter (e: e.name == "TOKENPROXY_PROVIDERS") brokerEnv) ++ [ "{}" ]));
@@ -1642,7 +1677,18 @@ let
     ++ (if (tokenproxyCredOf { kind = "multi-header"; source = "my-sso"; secret.name = "repo-session"; })
           == { kind = "multi-header"; headerName = null; source = "my-sso"; }
           && (tokenproxyCredOf { secret.name = "repo-token"; }) == { kind = "bearer"; headerName = null; } then [ ]
-        else [ "tokenproxy credential.source did not reach TOKENPROXY_PROVIDERS, or appeared unset" ]);
+        else [ "tokenproxy credential.source did not reach TOKENPROXY_PROVIDERS, or appeared unset" ])
+    # An unlimited tokenproxy warns until unclassified is set.
+    ++ (let openWith = repo: (sysEval { contribs.repo = nixpkgsLib.recursiveUpdate { enable = true; type = "tokenproxy";
+              tokenproxy = { url = "https://repo.example.com"; credential.kind = "none"; }; } repo; })
+              .config.scooter.permissions.openTokenproxies; in
+        if platform.config.scooter.permissions.openTokenproxies == [ ]
+          && openWith { } == [ "repo" ]
+          && openWith { tokenproxy.readOnly = true; } == [ ]
+          && openWith { tokenproxy.methods = [ "GET" ]; } == [ ]
+          && openWith { permissions.unclassified = "allow"; } == [ ]
+          && openWith { permissions.unclassified = "deny"; } == [ ]
+        then [ ] else [ "scooter.permissions.openTokenproxies does not name exactly the tokenproxies that limit nothing" ]);
   tokenproxyEnvOf = tp: builtins.listToAttrs (map (e: { inherit (e) name value; })
     (sysEval { contribs.repo = { enable = true; type = "tokenproxy";
       tokenproxy = { url = "https://repo.example.com"; credential.kind = "none"; } // tp; }; })
@@ -1666,6 +1712,12 @@ let
   permDocOf = e: builtins.fromJSON e.config.kubernetes.resources.configMaps.scooter-permissions-repo.data."repo.json";
   permThrows = e: !(builtins.tryEval (builtins.deepSeq (permDocOf e) true)).success;
   permCaps = { "read.a" = { match = [ { method = "GET"; path = "/a"; } ]; }; "read.b" = { }; "write" = { }; };
+  # An `ask` for memberless role:empty; `admins` could fill it.
+  permEmptyRole = admins: sysEval {
+    scooter.roles = { admin.members = nixpkgsLib.mkForce admins; empty = { }; };
+    contribs.repo = { enable = true; type = "tokenproxy"; tokenproxy = { url = "https://repo.example.com"; credential.kind = "none"; };
+      permissions = { capabilities = permCaps; rules."write" = { effect = "ask"; approvers = [ "role:empty" ]; }; }; };
+  };
   # Slack, GitHub and GitLab ship layers but enable none, so by default nothing changes.
   slackDoc = e: builtins.fromJSON e.config.kubernetes.resources.configMaps.scooter-permissions-slack.data."slack.json";
   shippedPermProblems =
@@ -1716,10 +1768,16 @@ let
         } then [ ] else [ "scooter-permissions-billing is not the folded billing permissions: ${builtins.toJSON permDoc}" ])
     ++ (if builtins.any (v: v.name == "scooter-permissions" && v.projected.sources == [
               { configMap.name = "scooter-permissions-airflow"; } { configMap.name = "scooter-permissions-billing"; }
-              { configMap.name = "scooter-permissions-k8s"; } { configMap.name = "scooter-permissions-snowflake"; } ])
+              { configMap.name = "scooter-permissions-k8s"; } { configMap.name = "scooter-permissions-snowflake"; }
+              { configMap.name = "scooter-permissions-tour"; } ])
           (res.deployments.agent-broker.spec.template.spec.volumes or [ ])
           && builtins.any (m: m.name == "scooter-permissions" && m.mountPath == "/etc/scooter/permissions") (brokerCtr.volumeMounts or [ ])
-        then [ ] else [ "broker does not mount scooter-permissions-airflow, -billing, -k8s and -snowflake at /etc/scooter/permissions" ])
+        then [ ] else [ "broker does not mount scooter-permissions-airflow, -billing, -k8s, -snowflake and -tour at /etc/scooter/permissions" ])
+    # tour_start asks an admin by default.
+    ++ (let d = builtins.fromJSON (res.configMaps.scooter-permissions-tour.data."tour.json" or "null"); in
+        if (d.capabilities.start.tools or null) == [ "tour_start" ]
+          && (d.rules.start or null) == { effect = "ask"; approvers = [ "role:admin" ]; } then [ ]
+        else [ "tour_start is not an ask approved by role:admin by default: ${builtins.toJSON d}" ])
     # Exact beats glob within a layer; a later layer beats both; `via` survives.
     ++ (let d = permDocOf (permWith { capabilities = permCaps; profile = [
             { rules = { "read.*" = "deny"; "read.a" = "allow"; "*" = "allow"; }; }
@@ -1735,11 +1793,15 @@ let
       { what = "an empty layer"; eval = permWith { capabilities = permCaps; profile = [ { } ]; }; }
       { what = "a ttl on allow"; eval = permWith { capabilities = permCaps; rules."write" = { effect = "allow"; ttl = "1h"; }; }; }
       { what = "an approver naming an undeclared role"; eval = permWith { capabilities = permCaps; rules."write" = { effect = "ask"; approvers = [ "role:nobody" ]; }; }; }
+      { what = "an ask nobody may approve: selfApprove = false and no approvers"; eval = permWith { capabilities = permCaps; rules."write" = { effect = "ask"; selfApprove = false; }; }; }
+      { what = "an ask whose only approver is a role nobody can join"; eval = permEmptyRole [ ]; }
       # The AWS-only fields, on a contrib checked per request.
       { what = "an iam matcher"; eval = permWith { capabilities = permCaps // { x.match = [ { iam.actions = [ "s3:Get*" ]; } ]; }; profile = [ { unclassified = "deny"; } ]; }; }
       { what = "unclassified = ask"; eval = permWith { capabilities = permCaps; unclassified = "ask"; }; }
       { what = "matchers capturing different {key}s"; eval = permWith { rules.w = "allow"; capabilities.w.match = [ { path = "/n/{ns}/*"; } { path = "/c/{cluster}"; } ]; }; }
     ])
+    # Admins can fill an empty role, so it may approve.
+    ++ (if permThrows (permEmptyRole [ "admin@example.com" ]) then [ "permissions refused an ask for an empty role an admin could fill" ] else [ ])
     # AWS enforces its own permissions, so the broker loads none.
     ++ (if !(platform.config.kubernetes.resources.configMaps ? scooter-permissions-aws) then [ ]
         else [ "permissions: aws has a broker permissions ConfigMap; its grants are checked by the contrib" ])
@@ -1754,12 +1816,18 @@ let
           && e.config.scooter.approvals.permissions.grantsPrefix == "/permissions/grants"
           && (!e.config.scooter.broker.fga.enable || fga ? permission)
         then [ ] else [ "permissions ask: ${builtins.toJSON d} ${builtins.toJSON e.config.scooter.approvals}" ])
-    # The example's k8s clusters, Snowflake's role switch and Airflow ask; without them nothing does.
+    # The example's k8s clusters, Snowflake's role switch, Airflow and tour_start ask; without them nothing does.
     ++ (if (sysEval { contribs.k8s = { clusters = nixpkgsLib.mkForce { }; permissions.rules = nixpkgsLib.mkForce { }; };
-                      contribs.snowflake.enable = nixpkgsLib.mkForce false; contribs.airflow.enable = nixpkgsLib.mkForce false; })
+                      contribs.snowflake.enable = nixpkgsLib.mkForce false; contribs.airflow.enable = nixpkgsLib.mkForce false;
+                      contribs.tour.permissions.rules.start = nixpkgsLib.mkForce "deny"; })
           .config.scooter.approvals ? permissions then [ "the approval route for ask appears with no ask rule" ] else [ ])
-    ++ (if builtins.filter (e: e.name == "PERMISSIONS") brokerEnv == [ { name = "PERMISSIONS"; value = builtins.toJSON [ "airflow" "billing" "k8s" "snowflake" ]; } ] then [ ]
-        else [ "broker.env.PERMISSIONS does not list airflow, billing, k8s and snowflake" ])
+    ++ (if builtins.filter (e: e.name == "PERMISSIONS") brokerEnv == [ { name = "PERMISSIONS"; value = builtins.toJSON [ "airflow" "billing" "k8s" "snowflake" "tour" ]; } ] then [ ]
+        else [ "broker.env.PERMISSIONS does not list airflow, billing, k8s, snowflake and tour" ])
+    # The broker refuses a mounted file whose hash is not this.
+    ++ (let digests = builtins.fromJSON (builtins.head (map (e: e.value) (builtins.filter (e: e.name == "PERMISSIONS_SHA256") brokerEnv) ++ [ "{}" ]));
+            want = nixpkgsLib.mapAttrs (n: _: builtins.hashString "sha256" res.configMaps."scooter-permissions-${n}".data."${n}.json") digests; in
+        if digests != { } && digests == want then [ ]
+        else [ "broker.env.PERMISSIONS_SHA256 is not the sha256 of each permissions ConfigMap: ${builtins.toJSON digests}" ])
     # Scope keys and exceptParams reach the broker.
     ++ (let d = permDocOf (permWith { rules.w = "ask"; capabilities.w = { scope = [ "labels" ];
             match = [ { path = "/n/{ns}/**"; exceptParams.dryRun = "All"; } { path = "/m/{ns}"; } ]; }; }); in
@@ -1960,6 +2028,15 @@ let
         else [ "K8S_CLUSTERS_JSON does not carry an eks cluster's auth" ])
     ++ (if (k8sClusters.home.impersonate or null) == "scooter-k8s" && (k8sClusters.prod-eu.impersonate or "x") == null then [ ]
         else [ "K8S_CLUSTERS_JSON does not carry each cluster's impersonate user" ])
+    # null lets the broker default an inCluster cluster to its own namespace and kube-system.
+    ++ (if (k8sClusters.home ? protected_namespaces) && k8sClusters.home.protected_namespaces == null
+          && (k8sClusters.prod-eu.protected_namespaces or null) == [ "vault-*" ] then [ ]
+        else [ "K8S_CLUSTERS_JSON does not carry each cluster's protectedNamespaces" ])
+    # The k8s tools' disclosing results reach history as references only while it is enabled.
+    ++ (if sensitiveOf k8sHostEnv == [ "k8s_exec" "k8s_secret_reveal" ] then [ ]
+        else [ "host.env.SENSITIVE_TOOLS_JSON does not list k8s_exec and k8s_secret_reveal while k8s is enabled" ])
+    ++ (if sensitiveOf (hostEnvOf { contribs.k8s = { enable = nixpkgsLib.mkForce false; clusters = nixpkgsLib.mkForce { }; }; }) == null then [ ]
+        else [ "host.env.SENSITIVE_TOOLS_JSON is set while k8s is disabled; sensitive tools are not gated on the contrib" ])
     ++ (let r = k8sEval.config.kubernetes.resources; in
         if (builtins.head (r.clusterRoles.agent-broker-k8s-impersonate.rules or [ { } ])).resourceNames or [ ] == [ "scooter-k8s" ]
           && (r.clusterRoleBindings.agent-broker-k8s-impersonate.subjects or [ ]) != [ ]
@@ -2095,6 +2172,19 @@ let
       };
     in resolveInterruptRenderers (nixpkgsLib.filterAttrs (_: c: c.enable) e.config.contribs);
   renderersThrow = extra: !(builtins.tryEval (builtins.deepSeq (renderersWith extra) true)).success;
+  # broker.env.CARD_REQUIRES as JSON, null when unset.
+  cardRequiresOf = extra:
+    let
+      e = evalPlatform {
+        module = { ... }: {
+          imports = [ ./kubenix-config.nix ];
+          config = extra;
+        };
+      };
+      env = builtins.concatMap (c: c.env or [ ])
+        (builtins.attrValues (e.config.kubernetes.resources.deployments.agent-broker.spec.template.spec.containers or { }));
+      m = builtins.filter (x: x.name == "CARD_REQUIRES") env;
+    in if m == [ ] then null else builtins.fromJSON (builtins.head m).value;
   blockingOf = env:
     let m = builtins.filter (e: e.name == "BLOCKING_TOOLS_JSON") env;
     in if m == [ ] then { } else builtins.fromJSON (builtins.head m).value;
@@ -2113,6 +2203,56 @@ let
       valueIn = d: map (x: x.value) (builtins.filter (x: x.name == "AWAITING_INPUT_DB_NAME") (envOf d));
     in { host = valueIn "agent-host"; router = valueIn "conversation-router"; };
   awaitingOn = awaitingOf { };
+  # UI anchors reach the manifest; bad or duplicate ids fail.
+  resolveAnchors = import ../contrib/ui-anchors.nix { lib = nixpkgsLib; };
+  anchorsWith = extra:
+    let e = evalPlatform { module = { ... }: { imports = [ ./kubenix-config.nix ]; config = extra; }; };
+    in resolveAnchors (nixpkgsLib.filterAttrs (_: c: c.enable) e.config.contribs);
+  anchorsThrow = extra: !(builtins.tryEval (builtins.deepSeq (anchorsWith extra) true)).success;
+  anchorProblems =
+    let a = anchorsWith { contribs.ask-user.ui.anchors."ask-user.card" = { label = "Question card"; reveal.panelTab = "approvals"; }; }; in
+    (if a ? composer && a.composer.contrib == null then [ ] else [ "the core anchors (services/ui/src/anchors.json) do not reach the manifest" ])
+    ++ (if (a."settings.ssh".reveal.route or null) == "settings/ssh" && (a."panel.shares".contrib or null) == "shares"
+          && (a."view.boards".contrib or null) == "kanban" then [ ]
+        else [ "a settings tab, Session-tab section or view gets no anchor of its own" ])
+    ++ (if (a."ask-user.card".reveal.panelTab or null) == "approvals" && a."ask-user.card".contrib == "ask-user" then [ ]
+        else [ "a contrib's ui.anchors row does not reach the manifest" ])
+    ++ (if anchorsThrow { contribs.ask-user.ui.anchors."other.card".label = "x"; } then [ ]
+        else [ "a ui.anchors id outside the contrib's namespace does not fail the eval" ])
+    ++ (if anchorsThrow { contribs.ask-user.ui.anchors."ask-user.card" = { label = "x"; reveal.route = "https://example.com"; }; } then [ ]
+        else [ "a ui.anchors reveal.route that is not an app route does not fail the eval" ])
+    ++ (if anchorsThrow { contribs.settings.ui.anchors."settings.ssh".label = "x"; } then [ ]
+        else [ "two sources claiming one anchor id does not fail the eval" ]);
+
+  # Onboarding steps: enabled contribs' steps in order; bad references and clashes fail.
+  resolveOnboarding = import ../contrib/onboarding.nix { lib = nixpkgsLib; };
+  stepsWith = extra:
+    let e = evalPlatform { module = { ... }: { imports = [ ./kubenix-config.nix ]; config = extra; }; };
+    in resolveOnboarding (nixpkgsLib.filterAttrs (_: c: c.enable) e.config.contribs);
+  stepsThrow = extra: !(builtins.tryEval (builtins.deepSeq (stepsWith extra) true)).success;
+  sshStep = { title = "SSH"; why = "To push."; settingsTab = "ssh"; anchor = "settings.ssh"; };
+  probeIds = steps: builtins.filter (id: nixpkgsLib.hasPrefix "probe-" id) (map (x: x.id) steps);
+  onboardingProblems =
+    (let s = builtins.filter (x: nixpkgsLib.hasPrefix "probe-" x.id) (stepsWith {
+          contribs.ssh.onboarding.steps.probe-ssh = sshStep // { order = 30; };
+          contribs.shares.onboarding.steps.probe-share = { title = "Share"; why = "To show."; order = 10; optional = true; };
+        }); in
+        if map (x: x.id) s == [ "probe-share" "probe-ssh" ] && (builtins.elemAt s 1).contrib == "ssh"
+          && (builtins.elemAt s 1).settingsTab == "ssh" && (builtins.head s).optional then [ ]
+        else [ "contribs' onboarding.steps do not resolve in order with their fields: ${builtins.toJSON s}" ])
+    ++ (if probeIds (stepsWith { contribs.ssh.onboarding.steps.probe-ssh = sshStep // { enable = false; }; }) == [ ] then [ ]
+        else [ "an onboarding step with enable = false is still offered" ])
+    ++ (if probeIds (stepsWith { contribs.ssh.enable = nixpkgsLib.mkForce false; contribs.ssh.onboarding.steps.probe-ssh = sshStep // { settingsTab = null; anchor = null; }; }) == [ ] then [ ]
+        else [ "a disabled contrib's onboarding step is offered" ])
+    ++ (if stepsThrow { contribs.ssh.onboarding.steps.probe-ssh = sshStep // { settingsTab = "nope"; }; } then [ ]
+        else [ "an onboarding step naming an unknown settings tab does not fail the eval" ])
+    ++ (if stepsThrow { contribs.ssh.onboarding.steps.probe-ssh = sshStep // { settingsTab = "roles"; }; } then [ ]
+        else [ "an onboarding step opening an admin-only tab does not fail the eval" ])
+    ++ (if stepsThrow { contribs.ssh.onboarding.steps.probe-ssh = sshStep // { anchor = "nope"; }; } then [ ]
+        else [ "an onboarding step naming an unknown anchor does not fail the eval" ])
+    ++ (if stepsThrow { contribs.ssh.onboarding.steps.probe-ssh = sshStep; contribs.shares.onboarding.steps.probe-ssh = sshStep; } then [ ]
+        else [ "two contribs declaring one onboarding step id does not fail the eval" ]);
+
   askUserProblems =
     (if ((blockingOf hostEnv).AskUserQuestion.kind or null) == "ask-user.questions" then [ ]
      else [ "host.env.BLOCKING_TOOLS_JSON has no AskUserQuestion -> ask-user.questions row while ask-user is enabled" ])
@@ -2126,6 +2266,21 @@ let
         else [ "an interrupt renderer kind outside `<contrib>.` rendered — request kinds are no longer scoped by contrib" ])
     ++ (if renderersThrow { contribs.ask-user.ui.interruptRenderers."ask-user.more".entry = "ui/Missing.tsx"; } then [ ]
         else [ "an interrupt renderer whose entry does not exist rendered" ])
+    # Blocking tools skip the broker, so their kinds can't require.
+    ++ (if renderersThrow { contribs.ask-user.ui.interruptRenderers."ask-user.questions".requires = [ "sealed" ]; } then [ ]
+        else [ "requires on a blocking tool's kind rendered, though nothing would check it" ])
+    ++ (let r = renderersWith { contribs.ask-user.ui.interruptRenderers."ask-user.more" = { entry = "ui/QuestionCard.tsx"; placement = "overlay"; }; }; in
+        if r."ask-user.more".placement or null == "overlay" && r."ask-user.questions".placement or null == "thread" then [ ]
+        else [ "an interrupt renderer's placement is not in the manifest" ])
+    ++ (if cardRequiresOf { contribs = { settings.enable = nixpkgsLib.mkForce false; selfconfig.enable = nixpkgsLib.mkForce false; skills.enable = nixpkgsLib.mkForce false; }; } == null then [ ]
+        else [ "broker.env.CARD_REQUIRES is set though no card kind requires anything" ])
+    ++ (if (cardRequiresOf { contribs.ask-user.ui.interruptRenderers."ask-user.more" = { entry = "ui/QuestionCard.tsx"; requires = [ "sealed" ]; }; })."ask-user.more" or null
+          == [ "sealed" ] then [ ]
+        else [ "a card kind's requires does not reach broker.env.CARD_REQUIRES" ])
+    ++ (let env = hostEnvOf { contribs.ask-user.ui.interruptRenderers."ask-user.more" = { entry = "ui/QuestionCard.tsx"; requires = [ "sealed" ]; }; };
+            m = builtins.filter (x: x.name == "GATED_CARD_KINDS_JSON") env; in
+        if m != [ ] && builtins.elem "ask-user.more" (builtins.fromJSON (builtins.head m).value) then [ ]
+        else [ "a card kind with requires is not in host.env.GATED_CARD_KINDS_JSON, so an agent could raise it unchecked" ])
     ++ (if !(builtins.tryEval (builtins.deepSeq (hostEnvOf { contribs.ask-user.agent.blockingTools.Other.kind = "aws.x"; }) true)).success then [ ]
         else [ "a blocking tool kind outside `<contrib>.` rendered" ])
     ++ (if awaitingOn == { host = [ "contrib_ask_user" ]; router = [ "contrib_ask_user" ]; } then [ ]
@@ -2135,7 +2290,7 @@ let
     ++ (if !(builtins.tryEval (builtins.deepSeq (awaitingOf { contribs.aws.db.provides = [ "awaiting-input" ]; }) true)).success then [ ]
         else [ "two contribs providing awaiting-input rendered" ]);
 
-  # Hooks: name-conversation and the shipped contribs' (kanban), opt-out, contrib namespacing and gating.
+  # Hooks: name-conversation and the shipped contribs' (kanban, tour), opt-out, contrib namespacing and gating.
   hooksOf = env:
     let m = builtins.filter (e: e.name == "AGENT_HOOKS_JSON") env;
     in if m == [ ] then [ ] else builtins.fromJSON (builtins.head m).value;
@@ -2146,7 +2301,7 @@ let
   };
   stopHook = enable: { scooter.agent.hooks.nag = { inherit enable; event = "Stop"; command = "exit 0"; userCanDisable = true; }; };
   hookProblems =
-    (if hookIds { } == [ "name-conversation" "kanban.prompt-submit" "kanban.session-start" "kanban.stop" ] then [ ] else [ "AGENT_HOOKS_JSON has undeclared hooks: ${builtins.toJSON (hookIds { })}" ])
+    (if hookIds { } == [ "name-conversation" "kanban.prompt-submit" "kanban.session-start" "kanban.stop" "tour.guide" ] then [ ] else [ "AGENT_HOOKS_JSON has undeclared hooks: ${builtins.toJSON (hookIds { })}" ])
     ++ (let d = hooksOf (hostEnvOf { }); in
         if d != [ ] && ((builtins.head d).when or null) == "untitled" then [ ]
         else [ "the default name-conversation hook lost its `when = untitled` pre-filter" ])
@@ -2173,6 +2328,9 @@ let
     ++ (let r = providerById { scooter.agent.skillProviders.team = { command = "x"; timeout = 90; }; } "team"; in
         if r != [ ] && (builtins.head r).timeoutSec == 90 && (builtins.head r).waitSec == 90 then [ ]
         else [ "a provider with no `wait` does not wait its whole timeout" ])
+    ++ (let r = providerById { } "kanban.board"; in
+        if r != [ ] && (builtins.head r).brokerPath or null == "kanban/skills" && !((builtins.head r) ? command) then [ ]
+        else [ "kanban's board provider is not a broker provider, so a cold sandbox holds it" ])
     ++ (if providerById { scooter.agent.skillProviders.team = { command = "x"; enable = false; }; } "team" == [ ] then [ ]
         else [ "a provider still renders with enable = false" ])
     ++ (let r = providerById (echoProvider true) "echo.hello"; in
@@ -2226,9 +2384,43 @@ let
           contribs.echo.enable = nixpkgsLib.mkForce enable;
           contribs.echo.ui.views.probe = { label = "Probe"; entry = "ui/SettingsTab.tsx"; };
         }; in
-        (if ((probe true).views.probe.entry or null) == "echo/ui/SettingsTab.tsx" then [ ]
-         else [ "an enabled contrib's view is not in the UI's mounted manifest" ])
-        ++ (if (probe false).views or { } ? probe then [ "a disabled contrib's view is in the UI manifest" ] else [ ]))
+        (if ((probe true).views.probe.entry or null) == "echo/ui/SettingsTab.tsx" && (probe true).views.probe.switcher then [ ]
+         else [ "an enabled contrib's view is not in the UI's mounted manifest, listed in the switcher" ])
+        ++ (let hidden = uiManifestOf {
+              contribs.echo.enable = nixpkgsLib.mkForce true;
+              contribs.echo.ui.views.probe = { label = "Probe"; entry = "ui/SettingsTab.tsx"; switcher = false; };
+            }; in
+            if hidden.views.probe.switcher == false && !(hidden.anchors ? "view.probe") then [ ]
+            else [ "a view with switcher = false is listed, or has a switcher anchor" ])
+        ++ (if (probe false).views or { } ? probe then [ "a disabled contrib's view is in the UI manifest" ] else [ ])
+        ++ (if (probe true).views.probe.badge == null then [ ] else [ "a view without a badge has one in the UI manifest" ])
+        ++ (let badged = uiManifestOf {
+              contribs.echo.enable = nixpkgsLib.mkForce true;
+              contribs.echo.ui.views.probe = { label = "Probe"; entry = "ui/SettingsTab.tsx"; badge = "ui/ViewBadge.tsx"; };
+            }; in
+            if (badged.views.probe.badge or null) == "echo/ui/ViewBadge.tsx" then [ ]
+            else [ "a view's badge is not in the UI's mounted manifest as echo/ui/ViewBadge.tsx" ]))
+    ++ (if convUiThrow { contribs.echo.enable = nixpkgsLib.mkForce true; contribs.echo.ui.views.probe = { label = "X"; entry = "ui/SettingsTab.tsx"; badge = "ui/Missing.tsx"; }; } then [ ]
+        else [ "a view whose badge does not exist rendered" ])
+    ++ (let item = enable: extra: uiManifestOf {
+          contribs.echo.enable = nixpkgsLib.mkForce enable;
+          contribs.echo.ui.sidebar = { label = "Probe"; entry = "ui/SettingsTab.tsx"; } // extra;
+        }; in
+        (if ((item true { }).sidebar.echo.entry or null) == "echo/ui/SettingsTab.tsx"
+          && ((item true { }).anchors."sidebar.echo".reveal.drawer or null) == "sessions" then [ ]
+         else [ "an enabled contrib's sidebar item or its anchor is not in the UI's mounted manifest" ])
+        ++ (if (item false { }).sidebar or { } ? echo then [ "a disabled contrib's sidebar item is in the UI manifest" ] else [ ]))
+    ++ (if convUiThrow { contribs.echo.enable = nixpkgsLib.mkForce true; contribs.echo.ui.sidebar = { label = "X"; entry = "ui/Missing.tsx"; }; } then [ ]
+        else [ "a sidebar item whose entry does not exist rendered" ])
+    ++ (let header = enable: uiManifestOf {
+          contribs.echo.enable = nixpkgsLib.mkForce enable;
+          contribs.echo.ui.threadHeader = { label = "Probe"; entry = "ui/SettingsTab.tsx"; };
+        }; in
+        (if ((header true).threadHeaders.echo.entry or null) == "echo/ui/SettingsTab.tsx" then [ ]
+         else [ "an enabled contrib's thread header is not in the UI's mounted manifest" ])
+        ++ (if (header false).threadHeaders or { } ? echo then [ "a disabled contrib's thread header is in the UI manifest" ] else [ ]))
+    ++ (if convUiThrow { contribs.echo.enable = nixpkgsLib.mkForce true; contribs.echo.ui.threadHeader = { label = "X"; entry = "ui/Missing.tsx"; }; } then [ ]
+        else [ "a thread header whose entry does not exist rendered" ])
     ++ (if convUiThrow { contribs.echo.enable = nixpkgsLib.mkForce true; contribs.echo.ui.views.settings = { label = "X"; entry = "ui/SettingsTab.tsx"; }; } then [ ]
         else [ "a view shadowing /settings rendered" ])
     ++ (if convUiThrow { contribs.echo.enable = nixpkgsLib.mkForce true; contribs.echo.ui.views.usersboard = { label = "X"; entry = "ui/SettingsTab.tsx"; }; } then [ ]
@@ -2250,6 +2442,15 @@ let
     ++ (if builtins.elem "scooter-math.md" (skillsWith (_: { })) then [ "scooter-math.md ships while math is off by default" ] else [ ])
     ++ (if convUiThrow { contribs.math.enable = true; contribs.math.ui.markdownSyntax.entry = nixpkgsLib.mkForce "ui/Missing.tsx"; } then [ ]
         else [ "a markdownSyntax whose entry does not exist rendered" ]);
+
+  # recipe ships its fence and skill only when enabled.
+  recipeProblems =
+    let on = uiManifestOf { contribs.recipe.enable = true; }; off = uiManifestOf { }; in
+    (if (on.markdownFences.recipe.entry or null) == "recipe/ui/Recipe.tsx" then [ ]
+     else [ "enabling recipe did not put its markdownFences row in the UI's mounted manifest" ])
+    ++ (if (off.markdownFences or { }) ? recipe then [ "the UI manifest has recipe's fence while recipe is off by default" ] else [ ])
+    ++ gateProblems "scooter-recipe.md" "recipe"
+    ++ (if builtins.elem "scooter-recipe.md" (skillsWith (_: { })) then [ "scooter-recipe.md ships while recipe is off by default" ] else [ ]);
 
   # scooter.uploads: the body-limit formula, and that every layer gets it. The example
   # sets 50MB x 4 on an nginx-class Ingress.
@@ -2344,7 +2545,7 @@ let
               (envOf bothAgents.config.kubernetes.resources "agent-host" "GOOSE_BIN") true)).success then [ ]
         else [ "agent.command with fakeAgent should fail the render" ]);
 
-  allProblems = commandProblems ++ packageProblems ++ uploadsProblems ++ sysTaskProblems ++ askUserProblems ++ hookProblems ++ providerProblems ++ disabledContribProblems ++ settingsTabProblems ++ uiManifestProblems ++ conversationUiProblems ++ mathProblems ++ contribApiProblems ++ dirSkillProblems ++ legacyRootProblems ++ gitIdentityEnvProblems ++ searchProblems ++ oneEntrypointProblems ++ ownerProblems ++ jobImmutabilityProblems ++ sizeGuardProblems ++ skillProblems ++ problems ++ ddProblems ++ imagegenProblems ++ atProblems ++ googleProblems ++ ghOwnersProblems ++ sharesProblems ++ cfProblems ++ themeProblems ++ csProblems ++ dbProblems ++ poolerProblems ++ puProblems ++ mdProblems ++ ngProblems' ++ rolloutProblems ++ availabilityProblems ++ testProblems ++ schedProblems ++ otelProblems ++ coverageProblems ++ contribCoverageProblems ++ brokerDbProblems ++ dupEnvProblems ++ contribSeamProblems ++ sandboxSeamProblems ++ atlassianProblems ++ volumeProblems ++ approvalProblems ++ awaitingNotifyProblems ++ stage2Problems ++ contribDbProblems ++ contribGrantProblems ++ retireProblems ++ initGrantProblems ++ schemaGateProblems ++ fgaProblems ++ rolesProblems ++ sslProblems ++ vacuityProblems ++ approverProblems ++ conversationServiceProblems ++ selfAccessProblems ++ npProblems ++ sandboxOriginProblems ++ enforceProblems ++ uaProblems ++ folderServiceProblems ++ k8sProblems ++ awsPermProblems ++ tokenproxyProblems ++ permProblems ++ databricksProblems ++ githubProfilesProblems;
+  allProblems = commandProblems ++ packageProblems ++ uploadsProblems ++ sysTaskProblems ++ askUserProblems ++ anchorProblems ++ onboardingProblems ++ hookProblems ++ providerProblems ++ disabledContribProblems ++ settingsTabProblems ++ uiManifestProblems ++ conversationUiProblems ++ mathProblems ++ recipeProblems ++ contribApiProblems ++ dirSkillProblems ++ legacyRootProblems ++ gitIdentityEnvProblems ++ searchProblems ++ oneEntrypointProblems ++ ownerProblems ++ jobImmutabilityProblems ++ sizeGuardProblems ++ skillProblems ++ problems ++ ddProblems ++ imagegenProblems ++ atProblems ++ googleProblems ++ ghOwnersProblems ++ sharesProblems ++ cfProblems ++ themeProblems ++ csProblems ++ dbProblems ++ poolerProblems ++ puProblems ++ mdProblems ++ ngProblems' ++ rolloutProblems ++ availabilityProblems ++ testProblems ++ schedProblems ++ otelProblems ++ coverageProblems ++ contribCoverageProblems ++ brokerDbProblems ++ dupEnvProblems ++ contribSeamProblems ++ sandboxSeamProblems ++ atlassianProblems ++ volumeProblems ++ approvalProblems ++ awaitingNotifyProblems ++ stage2Problems ++ contribDbProblems ++ contribGrantProblems ++ retireProblems ++ initGrantProblems ++ schemaGateProblems ++ fgaProblems ++ rolesProblems ++ sslProblems ++ vacuityProblems ++ approverProblems ++ conversationServiceProblems ++ selfAccessProblems ++ npProblems ++ sandboxOriginProblems ++ enforceProblems ++ uaProblems ++ folderServiceProblems ++ callerAuthProblems ++ k8sProblems ++ awsPermProblems ++ tokenproxyProblems ++ permProblems ++ databricksProblems ++ githubProfilesProblems;
 in
 if allProblems == [ ]
 then "ok: deployments = ${haveDeps}; datadog + airtable + brave + kagi + duckduckgo (three search providers, each with its own tool) + configFiles + broker config-rollout + models + scheduler + otel wired; example covers every scooter.* namespace and every shipped contrib's own options; skills gated on the contrib being built; sandbox-shaping env is agent-host-only (one provisioning entrypoint); sandbox size default guard fires on 0 and 2 defaults; the renamed root (agentSandbox.*) fails the render; contribs reach the platform eval and configuring an unshipped one fails the render; deploy-time Jobs are spec-hash named; the stateless Deployments carry PDBs and soft topology spread; a scooter.packages override reaches exactly the images that use it; agent.command sets GOOSE_BIN to a wrapper the agent-host image ships\n"

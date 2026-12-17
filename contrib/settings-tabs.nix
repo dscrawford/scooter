@@ -5,9 +5,8 @@
 { lib }:
 
 let
-  # Must match SETTINGS_TABS in services/ui/src/view.ts. A contrib tab may not take one of
-  # these URLs; this only bites a contrib whose name is a built-in id.
-  builtinIds = [ "tasks" "skills" "claude" "modules" "admin" ];
+  # view.ts SETTINGS_TABS plus aliases; contrib tabs cannot take these.
+  builtinIds = [ "appearance" "skills" "hooks" "tasks" "claude" "users" "roles" "admin" ];
 
   resolveOne = name: c: tab:
     let
@@ -21,6 +20,8 @@ let
       "the id must be \"${name}\" or start with \"${name}-\", so tab URLs stay scoped to their contrib";
     assert check (!(lib.elem id builtinIds))
       "\"${id}\" is a built-in settings tab (${lib.concatStringsSep ", " builtinIds})";
+    assert check ((tab.section == null) != (tab.parent == null))
+      "set exactly one of `section` (its own sidebar row) and `parent` (a section of a built-in tab)";
     assert check (builtins.match "ui/[^/]+\\.tsx" tab.entry != null)
       "entry \"${tab.entry}\" must be a .tsx file directly in the contrib's ui/ directory";
     assert check (builtins.pathExists (c.src + "/${tab.entry}"))
@@ -31,7 +32,7 @@ let
       inherit id;
       value = {
         contrib = name;
-        inherit (tab) label order;
+        inherit (tab) label section parent order;
         entry = "${name}/${tab.entry}";
       };
     };

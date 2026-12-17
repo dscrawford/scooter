@@ -12,6 +12,7 @@ import hashlib
 import json
 import logging
 import re
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -68,6 +69,24 @@ def _closure(names: Iterable[str]) -> frozenset[str]:
             out.add(n)
             todo.extend(CONDITIONS[n].implies)
     return frozenset(out)
+
+
+def closure(names: Iterable[str]) -> frozenset[str]:
+    """`names` with every condition they imply; ValueError on an unknown one."""
+    if unknown := set(names) - set(CONDITIONS):
+        raise ValueError(f"unknown conditions {sorted(unknown)}; known are {sorted(CONDITIONS)}")
+    return _closure(names)
+
+
+def unmet_conditions(needed: frozenset[str], access: ConversationAccess | None) -> str | None:
+    """What the conversation lacks of `needed` and how to get it, None when it lacks nothing."""
+    # An unknown or unreadable conversation meets no condition.
+    failing = [n for n in sorted(needed) if access is None or not CONDITIONS[n].holds(access)]
+    if not failing:
+        return None
+    covered = {c for n in failing for c in CONDITIONS[n].covers}
+    failing = [n for n in failing if n not in covered]
+    return " and ".join(f"{CONDITIONS[n].need} ({CONDITIONS[n].remedy})" for n in failing)
 
 
 # Scope keys and values; hooks may add lists.
@@ -186,6 +205,10 @@ class Permissions:
             if below is None:
                 return None
             path = _with_encoded_repo(req.path, req.repo_path or "", below)
+        # Routers disagree on `//`, so an empty segment is ambiguous.
+        if any(p is not None and "//" in p for p in (path, below)):
+            return None
+        path, below = path if path == "/" else _untrailed(path), _untrailed(below)
         params = _params(req)
         out: dict[str, Scope] = {}
         covering: list[str] = []
@@ -209,8 +232,8 @@ class Permissions:
         found = self._match(req)
         if found is None:
             return Outcome("deny", (), (
-                f"{self.provider}: {req.method} {req.path} is ambiguous: an encoded path, "
-                f"or parameters repeated or in a body that is not form or JSON ({self._where})"
+                f"{self.provider}: {req.method} {req.path} is ambiguous: an encoded path, a GraphQL body "
+                f"it can't read, or parameters repeated or in a body that is not form or JSON ({self._where})"
             ))
         scopes, covering = found
         if not scopes:
@@ -285,15 +308,9 @@ class Permissions:
         """Why the asking conversation falls short of `needed`, None when it doesn't."""
         if not needed:
             return None
-        # An unknown or unreadable conversation meets no condition.
         access = await self.owners.access(identity.conversation_id) if self.owners else None
-        failing = [n for n in sorted(needed) if access is None or not CONDITIONS[n].holds(access)]
-        if not failing:
-            return None
-        covered = {c for n in failing for c in CONDITIONS[n].covers}
-        failing = [n for n in failing if n not in covered]
-        parts = " and ".join(f"{CONDITIONS[n].need} ({CONDITIONS[n].remedy})" for n in failing)
-        return f"{self.provider}: allowed only from {parts} ({self._where})"
+        parts = unmet_conditions(needed, access)
+        return None if parts is None else f"{self.provider}: allowed only from {parts} ({self._where})"
 
     @property
     def _where(self) -> str:
@@ -453,8 +470,8 @@ class Match:
             path=_opt_str(raw, "path"),
             except_path=except_path,
             repo_path=_opt_str(raw, "repoPath"),
-            params=tuple(sorted((k, _strings(v, f"params.{k}")) for k, v in params.items())),
-            except_params=tuple(sorted((k, _strings(v, f"exceptParams.{k}")) for k, v in excepts.items())),
+            params=tuple(sorted((k.lower(), _strings(v, f"params.{k}")) for k, v in params.items())),
+            except_params=tuple(sorted((k.lower(), _strings(v, f"exceptParams.{k}")) for k, v in excepts.items())),
             kind=_opt_str(raw, "kind"),
             repo=_opt_str(raw, "repo"),
             git_service=service,
@@ -501,7 +518,10 @@ class Match:
             return None
         if self.git_ref is not None and not any(glob_match(self.git_ref, u.ref) for u in req.ref_updates or ()):
             return None
-        if self.graphql_types is not None or self.graphql_field is not None:
+        on_graphql = self.graphql_types is not None or self.graphql_field is not None
+        # An unread GraphQL body may hold any operation.
+        unread_graphql = on_graphql and req.graphql is None and req.graphql_body is not None
+        if on_graphql and not unread_graphql:
             if not any(self._op_matches(op.type, op.fields) for op in req.graphql or ()):
                 return None
         # Last, so only a request that otherwise matches can be ambiguous.
@@ -523,6 +543,8 @@ class Match:
             values = params.get(name, set()) if params is not None else None
             if values is not None and len(values) == 1 and any(glob_match(g, v, sep=None) for v in values for g in globs):
                 return None
+        if unread_graphql:
+            raise _Ambiguous
         return got
 
     def _op_matches(self, op_type: str, fields: tuple[str, ...]) -> bool:
@@ -590,7 +612,7 @@ def _glob(pattern: str, sep: str | None) -> re.Pattern[str]:
     if depth:
         raise ValueError(f"unbalanced '{{' in glob {pattern!r}")
     try:
-        return re.compile("".join(out), re.DOTALL)
+        return re.compile("".join(out), re.DOTALL | re.IGNORECASE)
     except re.error as e:
         raise ValueError(f"glob {pattern!r}: {e}") from None
 
@@ -632,6 +654,29 @@ def _conditions(raw: object, key: str) -> frozenset[str]:
     return names
 
 
+def await_permission_files(directory: str, digests: Mapping[str, str], timeout: float = 20.0) -> None:
+    """Wait until each <directory>/<name>.json has its rendered sha256; raise naming those that never do.
+
+    A pod can start before the kubelet syncs its mounted ConfigMap, and the files
+    are read once, so a stale one would be enforced for the pod's whole life.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        stale = sorted(name for name, digest in digests.items() if _sha256(Path(directory) / f"{name}.json") != digest)
+        if not stale:
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"permissions files {stale} in {directory} are not the ones this pod was rendered with")
+        time.sleep(0.5)
+
+
+def _sha256(path: Path) -> str | None:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
 def attach_permissions(
     providers: Iterable[Provider], directory: str, names: Iterable[str], asker: Asker | None = None,
     owners: OwnerResolver | None = None,
@@ -664,13 +709,19 @@ class _Ambiguous(Exception):
 
 
 def _params(req: ForgeRequest) -> dict[str, set[str]] | None:
-    """Query and body parameters together; None when the body's are unknown."""
-    if req.body_params is None:
+    """Query and body parameters together, names case-folded; None when either is unknown."""
+    # Some upstreams split queries on `;` as well as `&`.
+    if req.body_params is None or ";" in req.query:
         return None
     params: dict[str, set[str]] = {}
     for name, values in (*parse_qs(req.query, keep_blank_values=True).items(), *req.body_params.items()):
-        params.setdefault(name, set()).update(values)
+        params.setdefault(name.lower(), set()).update(values)
     return params
+
+
+def _untrailed(path: str | None) -> str | None:
+    """`path` without a trailing `/`, which most upstreams ignore."""
+    return path[:-1] if path and path.endswith("/") else path
 
 
 def _with_encoded_repo(path: str, repo_path: str, below: str) -> str | None:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import threading
 from dataclasses import replace
 
 import httpx
@@ -10,7 +12,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from scooter_broker_lib.forge import DENY_HEADER, ForgeRequest, GraphQLOperation, RefUpdate, body_params
-from scooter_broker_lib.permissions import Permissions, glob_match
+from scooter_broker_lib.permissions import Permissions, await_permission_files, glob_match
 from scooter_broker_lib.transports.http_proxy import HttpProxy
 from scooter_broker_lib.types import Identity, Provider
 
@@ -468,3 +470,64 @@ async def test_check_capability_applies_the_rule():
 def test_an_unknown_condition_fails_to_load():
     with pytest.raises(ValueError, match="unknown conditions"):
         Permissions.from_json("slack", {"capabilities": SLACK, "rules": {"post": {"effect": "allow", "requires": ["interactive"]}}})
+
+
+async def test_an_unread_graphql_body_is_ambiguous_not_unclassified():
+    p = perms({"pr.create": "deny"}, "allow", FORGE)
+    unread = req("POST", "/graphql", graphql=None, graphql_body=b"{not json")
+    assert p.classify(unread) is None
+    d = await p.check(unread)
+    assert not d.allowed and "GraphQL body" in d.reason
+    # A GET's body is never parsed, so it's unread too.
+    assert not (await p.check(req("GET", "/graphql", graphql=None, graphql_body=b""))).allowed
+    # REST requests carry no GraphQL body and classify as before.
+    assert (await p.check(req("GET", "/repos/acme/x", repo="acme/x"))).allowed
+
+
+async def test_matching_ignores_case():
+    p = perms(STANDARD)
+    assert p.classify(req("post", "/API/Chat.PostMessage")) == ["post"]
+    assert p.classify(req("GET", "/api/conversations.history", "Channel=d123")) == ["read.channels", "read.dms"]
+    f = perms({"repo.read": "allow", "repo.push": "allow"}, "deny", FORGE)
+    assert not (await f.check(req("PATCH", "/repos/ACME/Terraform-aws", repo="ACME/Terraform-aws"))).allowed
+    release = RefUpdate("b" * 40, "a" * 40, "refs/heads/RELEASE/1.2")
+    push = req("POST", "/acme/x.git/git-receive-pack", kind="git", git_service="git-receive-pack", ref_updates=(release,))
+    assert "repo.push.release" in f.classify(push)
+    gql = req("POST", "/graphql", graphql=(GraphQLOperation("mutation", None, ("CreatePullRequest",)),))
+    assert f.classify(gql) == ["pr.create"]
+
+
+async def test_parameters_an_upstream_could_read_differently_are_ambiguous():
+    p = perms(STANDARD)
+    for query in ("channel=C1&Channel=D1", "channel=C1;channel=D1", "a=1;channel=C1"):
+        d = await p.check(req("GET", "/api/conversations.history", query))
+        assert not d.allowed and "is ambiguous" in d.reason, query
+    # A `;` only matters where a params matcher applies.
+    assert (await p.check(req("POST", "/api/chat.update", "a=1;b=2"))).allowed
+    assert body_params("application/json", b'{"channel": "D1", "channel": "C1"}') is None
+    assert body_params("application/json", b'{"a": {"b": 1, "b": 2}}') is None
+    assert body_params("application/x-www-form-urlencoded", b"a=1;channel=C1") is None
+    assert body_params("application/json", b'{"channel": "C1"}') == {"channel": ("C1",)}
+
+
+async def test_empty_segments_are_ambiguous_and_a_trailing_slash_is_ignored():
+    p = perms(STANDARD, "deny")
+    d = await p.check(req("GET", "//api/conversations.history", "channel=C1"))
+    assert not d.allowed and "is ambiguous" in d.reason
+    assert p.classify(req("POST", "/api/chat.update/")) == ["post"]
+    f = perms({}, "deny", {"merge": {"match": [{"repoPath": "/merges"}]}, "repo": {"match": [{"repoPath": ""}]}})
+    assert f.classify(req("POST", "/repos/o/r/merges/", repo="o/r", repo_path="/merges/")) == ["merge"]
+    assert f.classify(req("GET", "/repos/o/r/", repo="o/r", repo_path="/")) == ["repo"]
+    assert f.classify(req("POST", "/repos/o/r//merges", repo="o/r", repo_path="//merges")) is None
+
+
+def test_a_permissions_file_the_pod_was_not_rendered_with_stops_startup(tmp_path):
+    new = b'{"unclassified": "deny"}'
+    digest = hashlib.sha256(new).hexdigest()
+    (tmp_path / "media.json").write_bytes(b'{"unclassified": "allow"}')
+    with pytest.raises(RuntimeError, match=r"\['media'\]"):
+        await_permission_files(str(tmp_path), {"media": digest}, timeout=0)
+    # The kubelet syncing the mount mid-wait lets startup go on.
+    threading.Timer(0.2, (tmp_path / "media.json").write_bytes, (new,)).start()
+    await_permission_files(str(tmp_path), {"media": digest}, timeout=5)
+    await_permission_files(str(tmp_path), {}, timeout=0)

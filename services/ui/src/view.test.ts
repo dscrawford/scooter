@@ -8,7 +8,16 @@
 
 import { describe, it, expect } from "vitest";
 
-import { parsePath, pathFor, SETTINGS_TABS, DEFAULT_TAB, settingsTabList, resolveTab } from "./view.js";
+import {
+  parsePath,
+  pathFor,
+  SETTINGS_TABS,
+  DEFAULT_TAB,
+  settingsTabList,
+  settingsSections,
+  resolveTab,
+  nestedTabIds,
+} from "./view.js";
 
 describe("settings path parsing", () => {
   it("routes the root (and chat deep-links) to chat", () => {
@@ -35,6 +44,10 @@ describe("settings path parsing", () => {
   it("falls back to the default tab for a segment that is not a slug", () => {
     expect(parsePath("/settings/Not_A_Tab")).toEqual({ view: "settings", tab: DEFAULT_TAB });
     expect(parsePath("/settings/%2e%2e")).toEqual({ view: "settings", tab: DEFAULT_TAB });
+  });
+
+  it("sends the retired Users and Roles tab to Roles", () => {
+    expect(parsePath("/settings/admin")).toEqual({ view: "settings", tab: "roles" });
   });
 
   it("ignores extra path segments after the tab", () => {
@@ -65,7 +78,7 @@ describe("settings path building", () => {
 
 describe("tab declaration", () => {
   it("declares the expected tabs in sidebar order", () => {
-    expect(SETTINGS_TABS.map((t) => t.id)).toEqual(["tasks", "skills", "hooks", "claude", "appearance", "admin"]);
+    expect(SETTINGS_TABS.map((t) => t.id)).toEqual(["appearance", "skills", "hooks", "tasks", "claude", "users", "roles"]);
   });
 
   it("gives every tab a human label", () => {
@@ -74,29 +87,46 @@ describe("tab declaration", () => {
 });
 
 describe("tab list and resolution", () => {
-  const ECHO = { contrib: "echo", label: "Echo", order: 60 };
+  const ECHO = { contrib: "echo", label: "Echo", section: "integrations", order: 60 };
 
   it("is the built-ins alone without a manifest", () => {
     expect(settingsTabList({}, true).map((t) => t.id)).toEqual(SETTINGS_TABS.map((t) => t.id));
   });
 
-  it("places contrib tabs by order, ties broken by id", () => {
+  it("places contrib tabs by section, then order, ties broken by id", () => {
     const ids = settingsTabList({
       echo: ECHO,
-      "echo-b": { ...ECHO, order: 15 },
-      "echo-a": { ...ECHO, order: 15 },
+      "echo-b": { ...ECHO, section: "sandbox", order: 15 },
+      "echo-a": { ...ECHO, section: "sandbox", order: 15 },
     }, true).map((t) => t.id);
-    expect(ids).toEqual(["tasks", "echo-a", "echo-b", "skills", "hooks", "claude", "appearance", "admin", "echo"]);
+    expect(ids).toEqual(["appearance", "skills", "echo-a", "echo-b", "hooks", "tasks", "claude", "echo", "users", "roles"]);
   });
 
-  it("hides the Admin Area from anyone not in the admin role", () => {
-    expect(settingsTabList({}).map((t) => t.id)).not.toContain("admin");
-    expect(resolveTab("admin", settingsTabList({}))).toBe(DEFAULT_TAB);
+  it("drops a contrib tab in Admin or an unknown section", () => {
+    const ids = settingsTabList({ echo: { ...ECHO, section: "admin" }, "echo-x": { ...ECHO, section: "nope" } }, true);
+    expect(ids.map((t) => t.id)).not.toContain("echo");
+    expect(ids.map((t) => t.id)).not.toContain("echo-x");
+  });
+
+  it("groups rows under their sections and skips empty ones", () => {
+    const sections = settingsSections(settingsTabList({}));
+    expect(sections.map((s) => [s.label, s.tabs.map((t) => t.id)])).toEqual([
+      ["Appearance", ["appearance"]],
+      ["Sandbox Customization", ["skills", "hooks", "tasks"]],
+      ["Integrations", ["claude"]],
+    ]);
+  });
+
+  it("hides Users and Roles from anyone not in the admin role", () => {
+    for (const id of ["users", "roles"]) {
+      expect(settingsTabList({}).map((t) => t.id)).not.toContain(id);
+      expect(resolveTab(id, settingsTabList({}))).toBe(DEFAULT_TAB);
+    }
   });
 
   it("never lets a contrib row shadow a built-in", () => {
     const list = settingsTabList({ skills: { ...ECHO, label: "Hijack" } });
-    expect(list.filter((t) => t.id === "skills")).toEqual([{ id: "skills", label: "Skills", order: 20 }]);
+    expect(list.filter((t) => t.id === "skills")).toEqual([{ id: "skills", label: "Skills", section: "sandbox", order: 10 }]);
   });
 
   it("resolves a contrib tab only when the manifest lists it", () => {
@@ -105,6 +135,24 @@ describe("tab list and resolution", () => {
     expect(resolveTab("echo", settingsTabList({ echo: ECHO }))).toBe("echo");
     expect(resolveTab("echo", settingsTabList({}))).toBe(DEFAULT_TAB);
     expect(resolveTab("skills", settingsTabList({}))).toBe("skills");
+  });
+
+  it("draws a tab with a parent inside it, not in the sidebar", () => {
+    const tabs = {
+      "echo-b": { contrib: "echo", label: "B", parent: "skills", order: 20 },
+      "echo-a": { contrib: "echo", label: "A", parent: "skills", order: 20 },
+      "echo-first": { contrib: "echo", label: "First", parent: "skills", order: 5 },
+    };
+    expect(settingsTabList(tabs).map((t) => t.id)).not.toContain("echo-a");
+    expect(nestedTabIds(tabs, "skills")).toEqual(["echo-first", "echo-a", "echo-b"]);
+    expect(nestedTabIds(tabs, "hooks")).toEqual([]);
+    // Its old URL opens the parent.
+    expect(resolveTab("echo-a", settingsTabList(tabs), tabs)).toBe("skills");
+  });
+
+  it("never draws a tab inside Admin or a contrib tab", () => {
+    expect(nestedTabIds({ echo: { parent: "admin", order: 1 } }, "admin")).toEqual([]);
+    expect(nestedTabIds({ "echo-x": { parent: "echo", order: 1 } }, "echo")).toEqual([]);
   });
 });
 
@@ -125,5 +173,13 @@ describe("contrib view routing", () => {
     expect(pathFor("contrib", DEFAULT_TAB, "roadmap")).toBe("/roadmap");
     expect(pathFor("contrib", DEFAULT_TAB, "roadmap", "f1")).toBe("/roadmap/f1");
     expect(parsePath(pathFor("contrib", DEFAULT_TAB, "roadmap", "f1"), views).viewPath).toBe("f1");
+  });
+});
+
+describe("the Needs attention page", () => {
+  it("has its own path, ahead of a contrib view of the same name", () => {
+    expect(parsePath("/approvals", ["approvals"])).toEqual({ view: "attention", tab: DEFAULT_TAB });
+    expect(parsePath("/attention", ["attention"])).toEqual({ view: "attention", tab: DEFAULT_TAB });
+    expect(pathFor("attention")).toBe("/attention");
   });
 });

@@ -22,9 +22,18 @@
 
     skills."scooter-ssh.md" = ./skills/scooter-ssh.md;
 
+    onboarding.steps.ssh-key = {
+      title = "Use your SSH key";
+      why = "In your private conversations, ssh and git over ssh sign in as you. Add the key's public half wherever you sign in.";
+      order = 40;
+      settingsTab = "ssh";
+      optional = true;
+    };
+
     ui.settingsTabs = [{
       label = "SSH key";
-      order = 50;
+      section = "identity";
+      order = 10;
       entry = "ui/SettingsTab.tsx";
       api = true;
     }];

@@ -249,6 +249,25 @@ describe("ACP -> AG-UI bridge", () => {
     expect(bridge.answerPermission("aws-req-1", "approve")).toBe(false); // already settled
   });
 
+  it("an external interrupt's onAnswer gets the card's result, but not on a cancel", async () => {
+    const agent = createFakeAcpAgent();
+    const exec = createSandboxExecBackend(createFakeSandboxApi());
+    const bridge = createSessionBridge({
+      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      exec,
+      acpClient: acpClientFromTransport(agent.transport, exec),
+    });
+    const onAnswer = vi.fn();
+    const raise = (id: string) =>
+      bridge.raiseInterrupt({ id, message: "SSH key", options: [{ optionId: "done", name: "Done", kind: "allow_once" }], onAnswer });
+    raise("settings-1");
+    bridge.answerPermission("settings-1", "done", undefined, { changed: ["replaced the SSH key"] });
+    expect(onAnswer).toHaveBeenLastCalledWith("done", undefined, { changed: ["replaced the SSH key"] });
+    raise("settings-2");
+    bridge.answerPermission("settings-2", "", undefined, { changed: ["forged"] });
+    expect(onAnswer).toHaveBeenLastCalledWith(null, undefined, undefined);
+  });
+
   it("withdrawInterrupt settles an external interrupt without firing onAnswer", async () => {
     const agent = createFakeAcpAgent();
     agent.setScript([{ finish: { stopReason: "end_turn" } }]);
@@ -373,6 +392,68 @@ describe("ACP -> AG-UI bridge", () => {
       .join("");
     expect(shown).toBe("On it.");
     expect(shown).not.toContain("<title>");
+  });
+
+  it("shows <message> spans as text and drops the tags, even from thinking", async () => {
+    const agent = createFakeAcpAgent();
+    agent.setScript([
+      { emit: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "plan <mess" } } },
+      { emit: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "age>Checking.</message>" } } },
+      { emit: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "<message>Done.</message>" } } },
+      { finish: { stopReason: "end_turn" } },
+    ]);
+
+    const exec = createSandboxExecBackend(createFakeSandboxApi());
+    const bridge = createSessionBridge({
+      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      exec,
+      acpClient: acpClientFromTransport(agent.transport, exec),
+    });
+    const broadcast = collect(bridge);
+
+    await bridge.start();
+    await bridge.prompt({ threadId: "t1", text: "go" });
+
+    const deltas = (type: string) =>
+      broadcast
+        .filter((e) => e.type === type)
+        .map((e) => (e as { delta: string }).delta)
+        .join("");
+    expect(deltas("TEXT_MESSAGE_CONTENT")).toBe("Checking.Done.");
+    expect(deltas("REASONING_MESSAGE_CONTENT")).toBe("plan ");
+  });
+
+  it("strips a later turn's <title> marker and reports it as a rename", async () => {
+    const agent = createFakeAcpAgent();
+    const exec = createSandboxExecBackend(createFakeSandboxApi());
+    const bridge = createSessionBridge({
+      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      exec,
+      acpClient: acpClientFromTransport(agent.transport, exec),
+    });
+    const titles: Array<[string, boolean]> = [];
+    bridge.onTitle((t, rename) => titles.push([t, rename]));
+    const broadcast = collect(bridge);
+    await bridge.start();
+
+    agent.setScript([
+      { emit: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "<title>Reduce CPU requests</title>" } } },
+      { finish: { stopReason: "end_turn" } },
+    ]);
+    await bridge.prompt({ threadId: "t1", text: "reduce the defaults" });
+    agent.setScript([
+      { emit: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "<title>Shrink sandbox defaults</title>" } } },
+      { emit: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done." } } },
+      { finish: { stopReason: "end_turn" } },
+    ]);
+    await bridge.prompt({ threadId: "t1", text: "it's server-config specific" });
+
+    expect(titles).toEqual([["Reduce CPU requests", false], ["Shrink sandbox defaults", true]]);
+    const shown = broadcast
+      .filter((e): e is { type: "TEXT_MESSAGE_CONTENT"; messageId: string; delta: string } => e.type === "TEXT_MESSAGE_CONTENT")
+      .map((e) => e.delta)
+      .join("");
+    expect(shown).toBe("Done.");
   });
 
   it("maps tool_call + tool_call_update to ToolCall start/args/result", async () => {

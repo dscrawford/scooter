@@ -13,6 +13,14 @@ let
   # The router's sandbox-host listener. Must differ from the main (8080) and
   # self-access listeners, or the second bind fails and the router crash-loops.
   sandboxPort = 8082;
+  # Presented to agent-host, which checks it under scooter.auth.callerAuth.
+  callerTokenDir = "/var/run/secrets/scooter-agent-host-caller";
+  callerTokenVolume = {
+    name = "agent-host-caller-token";
+    projected.sources = [{ serviceAccountToken = { audience = "scooter-agent-host-caller"; path = "token"; }; }];
+  };
+  callerTokenMount = { name = "agent-host-caller-token"; mountPath = callerTokenDir; readOnly = true; };
+  callerTokenEnv = { name = "CALLER_TOKEN_PATH"; value = "${callerTokenDir}/token"; };
   routerPorts =
     if ccfg.selfAccess.enable && builtins.elem ccfg.selfAccess.port [ 8080 sandboxPort ] then
       # A `throw`, since kubenix has no `assertions` option.
@@ -26,9 +34,12 @@ let
       throw "scooter.auth.enforce needs scooter.auth.sessionCheckUrl in header mode, or the router refuses every browser request."
     else "true";
   # The broker would refuse every approval if the router never minted one.
+  # Enforcing needs it to prove who approved.
   userAssertionSecret =
     if cfg.auth.userAssertionSecret != null && !cfg.auth.enforce then
       throw "scooter.auth.userAssertionSecret needs scooter.auth.enforce, or the broker refuses every approval."
+    else if cfg.auth.userAssertionSecret == null && cfg.auth.enforce then
+      throw "scooter.auth.enforce needs scooter.auth.userAssertionSecret, or the broker refuses every approval (it cannot prove who approved)."
     else cfg.auth.userAssertionSecret;
 in
 {
@@ -393,6 +404,7 @@ in
             metadata.labels.app = "conversation-controller";
             spec = {
               serviceAccountName = "conversation-controller";
+              volumes = [ callerTokenVolume ];
               # Starts only once agent-db-migrate has applied this release.
               initContainers = cfg.schemaGate.initContainers.conversation-controller or [ ];
               containers.controller = {
@@ -400,8 +412,10 @@ in
                 image = ccfg.image;
                 imagePullPolicy = cfg.pullPolicy;
                 command = [ "conversation-controller" ];
+                volumeMounts = [ callerTokenMount ];
                 env = [
                   { name = "NAMESPACE"; value = cfg.namespace; }
+                  callerTokenEnv
                   { name = "CONVERSATION_POD_CAP"; value = toString ccfg.podCap; }
                   # The leader-election Lease holder identity.
                   { name = "POD_NAME"; valueFrom.fieldRef.fieldPath = "metadata.name"; }
@@ -485,6 +499,7 @@ in
             metadata.labels.app = "conversation-router";
             spec = {
               serviceAccountName = "conversation-router";
+              volumes = [ callerTokenVolume ];
               # Starts only once agent-db-migrate has applied this release.
               initContainers = cfg.schemaGate.initContainers.conversation-router or [ ];
               containers.router = {
@@ -492,12 +507,14 @@ in
                 image = ccfg.routerImage;
                 imagePullPolicy = cfg.pullPolicy;
                 command = [ "conversation-router" ];
+                volumeMounts = [ callerTokenMount ];
                 ports = builtins.seq routerPorts [{ containerPort = 8080; name = "agui"; }]
                   ++ lib.optional ccfg.selfAccess.enable { containerPort = ccfg.selfAccess.port; name = "self"; }
                   # The sandbox-host listener: the only port the public wildcard Ingress reaches.
                   ++ lib.optional (cfg.ingress.sandboxDomain != "") { containerPort = sandboxPort; name = "sandbox"; };
                 env = [
                   { name = "NAMESPACE"; value = cfg.namespace; }
+                  callerTokenEnv
                   # The fallback Service for unassigned requests must select the
                   # agent-host pods, not the `agent-host` Service that fronts the router.
                   { name = "AGENT_HOST_SERVICE"; value = "agent-host-pods"; }

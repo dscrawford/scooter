@@ -14,10 +14,10 @@ import hashlib
 import json
 import logging
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -85,15 +85,17 @@ class Call:
 class _Asking:
     what: str
     detail: str
+    # Approval scope the tool adds beyond the request's own.
+    scope: Mapping[str, object] = field(default_factory=dict)
 
 
 _ASKING: ContextVar[_Asking | None] = ContextVar("k8s_asking", default=None)
 
 
 @contextmanager
-def asking(what: str, detail: str = "") -> Iterator[None]:
+def asking(what: str, detail: str = "", scope: Mapping[str, object] | None = None) -> Iterator[None]:
     """Names the tool call for its approval card, with `detail` (a diff, say) under it."""
-    token = _ASKING.set(_Asking(what, detail))
+    token = _ASKING.set(_Asking(what, detail, dict(scope or {})))
     try:
         yield
     finally:
@@ -103,6 +105,11 @@ def asking(what: str, detail: str = "") -> Iterator[None]:
 def card_detail() -> str:
     a = _ASKING.get()
     return a.detail if a else ""
+
+
+def card_scope() -> Mapping[str, object]:
+    a = _ASKING.get()
+    return a.scope if a else {}
 
 
 def _tool() -> ToolContext | None:
@@ -449,7 +456,7 @@ def _restart_patch(at: str) -> dict:
 
 
 def _exit_code(status: bytes | None) -> int | None:
-    """The exit code from the v4 error channel's Status."""
+    """The exit code from the v4 error channel's Status; K8sError if the command never ran."""
     if status is None:
         return None
     try:
@@ -464,7 +471,8 @@ def _exit_code(status: bytes | None) -> int | None:
                 return int(cause.get("message"))
             except (TypeError, ValueError):
                 return None
-    return None
+    # e.g. the executable isn't in the container's image.
+    raise K8sError(f"exec failed: {doc.get('message') or doc.get('reason') or 'no reason given'}", doc.get("code"))
 
 
 def resolve(resources: list[Resource], kind: str, api_version: str = "") -> Resource:

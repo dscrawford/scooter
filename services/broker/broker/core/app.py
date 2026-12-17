@@ -19,9 +19,9 @@ from scooter_broker_lib.commit_identity import resolve as resolve_commit_identit
 from scooter_broker_lib.context import BrokerContext
 from scooter_broker_lib.owner import OwnerResolver, agent_host_fetcher
 from scooter_broker_lib.user_secrets import KeyRing, SecretBox
-from scooter_broker_lib.approvals import HostCards
+from scooter_broker_lib.approvals import CardGate, HostCards, set_card_gate
 from scooter_broker_lib.permission_asks import PermissionAsks
-from scooter_broker_lib.permissions import attach_permissions
+from scooter_broker_lib.permissions import attach_permissions, await_permission_files
 from scooter_broker_lib.registry import discover_providers
 from scooter_broker_lib.types import Identity
 from scooter_lib.logging_config import configure_logging
@@ -66,7 +66,9 @@ def create_app() -> FastAPI:
         user_secrets=SecretBox(_load_keyring),
         roles=roles,
     )
+    set_card_gate(CardGate.build(json.loads(settings.card_requires), context.owners))
     permitted = json.loads(settings.permissions)
+    await_permission_files(settings.permissions_dir, json.loads(settings.permissions_sha256))
     # Only a deployment with permissions can raise an `ask`, so only it gets the approval routes.
     asks = PermissionAsks.build(
         store_config, context.owners, authorizer, HostCards(settings.agent_host_url) if settings.agent_host_url else None,
@@ -108,6 +110,8 @@ def create_app() -> FastAPI:
                 except Exception:
                     # Checks fail closed until a model exists.
                     logger.exception("writing the OpenFGA authorization model failed")
+            if settings.user_assertion_required and not settings.user_assertion_secret:
+                logger.error("USER_ASSERTION_SECRET is unset, so every relayed approval is refused")
             await role_sync.start()
             for p in providers:
                 if p.on_startup is not None:

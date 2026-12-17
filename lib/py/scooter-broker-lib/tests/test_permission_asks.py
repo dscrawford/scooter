@@ -11,7 +11,7 @@ from scooter_broker_lib.approvals import Approver
 from scooter_broker_lib.authz import EntryAuthorizer
 from scooter_broker_lib.forge import ForgeRequest
 from scooter_broker_lib.permission_asks import AskError, PermissionAsks, _payload, fga_object
-from scooter_broker_lib.permission_grants import PermissionGrantSource
+from scooter_broker_lib.permission_grants import PermissionGrantSource, covers
 from scooter_broker_lib.permissions import AskHooks, Permissions, Rule
 from scooter_broker_lib.testing import create_schema, sqlite_config
 from scooter_broker_lib.types import Identity
@@ -348,3 +348,15 @@ async def test_asking_ahead_is_refused_where_the_rule_could_never_hold():
     with pytest.raises(AskError, match="make_conversation_private"):
         await asks.request(IDENT, "k8s", "write", {"namespace": "pay"}, 5, "deploy")
     assert not cards.raised
+
+
+def test_an_approval_scope_ignores_case():
+    assert covers(None, "repo.write", {"repo": "acme/x"}, {"repo": "ACME/X"})
+    assert not covers(None, "repo.write", {"repo": "acme/x"}, {"repo": "acme/y"})
+
+
+async def test_asking_ahead_keeps_the_task_summary_for_approvers():
+    asks, _, _ = await _kube()
+    req_ = await asks.request(IDENT, "k8s", "secret", {"namespace": "pay", "name": "db-*"}, 5, "debug",
+                              summary="Rotating the payments DB password.")
+    assert (await asks.approvals.get(req_.id)).summary == "Rotating the payments DB password."

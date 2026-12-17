@@ -5,6 +5,8 @@ name: CI
 # `full-ci` get the `full` tier: everything, adding the image builds, db
 # migrations, sharded e2e, the whole nixosTest matrix and the path-gated k3d jobs.
 # The opt-in flake, bench and e2e-full jobs stay label-driven on either tier.
+# A full-tier change confined to contribs runs only their e2e specs and contrib
+# nixosTests (scripts/ci-scope.mjs).
 # A change to only VERSION and CHANGELOG.md is a release: its PR gets the `skip`
 # tier and runs nothing, so it is ready once approved; its queue entry gets the
 # `release` tier, the full tier plus e2e-full and the heavy nixosTests, all required.
@@ -41,6 +43,8 @@ jobs:
       full: ${{ steps.tier.outputs.full }}
       release: ${{ steps.tier.outputs.release }}
       skip: ${{ steps.tier.outputs.skip }}
+      # Contribs a contrib-only full-tier change tests; empty runs everything.
+      contribs: ${{ steps.scope.outputs.contribs }}
       # The `e2e-target:` grep; empty unless the PR opted in.
       e2e_target: ${{ steps.e2e-target.outputs.pattern }}
       # Runner per matrix entry, weighted by each fleet's capacity.
@@ -54,6 +58,9 @@ jobs:
             scripts/ci-report.mjs
             .github/ci-gates.yml
             .github/scripts/e2e-target-pattern.sh
+            scripts/ci-scope.mjs
+            contrib/
+            test/e2e/*.spec.ts
           sparse-checkout-cone-mode: false
       - id: tier
         env:
@@ -62,6 +69,14 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
         run: node scripts/ci-report.mjs tier --labels "$LABELS"
+      # A release and the nightly test everything.
+      - id: scope
+        if: steps.tier.outputs.full == 'true' && steps.tier.outputs.release != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+        run: node scripts/ci-scope.mjs scope
       # A release runs the whole suite, never a target.
       - id: e2e-target
         if: steps.tier.outputs.release != 'true'
@@ -529,6 +544,7 @@ jobs:
       HEAVY_TESTS: "dev-env-scooter-module"
       # Include heavy tests when: the nightly, a release, OR the PR has the label.
       INCLUDE_HEAVY: ${{ github.event_name == 'workflow_dispatch' || needs.tier.outputs.release == 'true' || contains(github.event.pull_request.labels.*.name, 'full-nixos-tests') }}
+      CONTRIBS: ${{ needs.tier.outputs.contribs }}
     steps:
       - uses: actions/checkout@v5
       - uses: nixbuild/nix-quick-install-action@v30
@@ -556,6 +572,13 @@ jobs:
             tests=$(echo "$tests" | jq -c --arg core "$CORE_TESTS" \
               '($core | split(" ")) as $c | [ .[] | select( . as $t | ($c | index($t)) ) ]')
             echo "pr tier: core tests only — add the 'full-ci' label for the whole matrix"
+          fi
+          if [ -n "$CONTRIBS" ]; then
+            # shellcheck disable=SC2086 # one check name per contrib
+            keep="$CORE_TESTS dev-env-contrib-sandbox $(printf 'dev-env-contrib-%s ' $CONTRIBS)"
+            tests=$(echo "$tests" | jq -c --arg keep "$keep" \
+              '($keep | split(" ")) as $k | [ .[] | select( . as $t | ($k | index($t)) ) ]')
+            echo "contrib-only change: core tests plus the contrib tests of $CONTRIBS"
           fi
           echo "tests=$tests" >> "$GITHUB_OUTPUT"
           echo "matrix: $tests"
@@ -670,6 +693,7 @@ jobs:
               # the converge spec.
               - 'services/agent-host/src/session/k8sProvisioner.ts'
               - 'test/support/cluster.ts'
+              - 'test/support/k3d-crun.sh'
             # `example` and `platform` are separate outputs so the platform smoke and
             # the sandbox-image specs can run independently.
             example:
@@ -843,23 +867,15 @@ jobs:
           skipAddingSubstituter: ${{ startsWith(runner.name, 'onprem') }}
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
-      # The rancher/k3s image ships only runc, which gives non-privileged systemd no writable cgroup,
-      # and a user-namespaced pod cannot fall back to `privileged`. So hand the node a crun (plus the
-      # store it links against). k3s detects it on PATH and registers the `crun` RuntimeClass.
+      # k3s 1.35 plus nix crun, like every test cluster.
       - name: create k3d cluster (k3s 1.35, with crun)
         run: |
           set -euo pipefail
-          crun=$(readlink -f "$(nix build --no-link --print-out-paths nixpkgs#crun)/bin/crun")
-          nix shell nixpkgs#k3d nixpkgs#kubectl -c k3d cluster create scooter-userns --no-lb --wait \
-            --image rancher/k3s:v1.35.4-k3s1 \
-            -v /nix/store:/nix/store:ro@server:0 \
-            -v "$crun:/usr/local/bin/crun:ro@server:0"
+          . test/support/k3d-crun.sh
+          mapfile -t crun_args < <(k3d_crun_args .)
+          nix shell nixpkgs#k3d -c k3d cluster create scooter-userns --no-lb --wait "${crun_args[@]}"
           nix shell nixpkgs#k3d -c k3d kubeconfig merge scooter-userns --kubeconfig-merge-default
-          for _ in $(seq 60); do
-            nix shell nixpkgs#kubectl -c kubectl get runtimeclass crun >/dev/null 2>&1 && break
-            sleep 2
-          done
-          nix shell nixpkgs#kubectl -c kubectl get runtimeclass crun
+          nix shell nixpkgs#kubectl -c bash -c ". test/support/k3d-crun.sh && wait_for_crun_runtimeclass"
 
       - name: build + import sandbox image
         run: |
@@ -1564,8 +1580,10 @@ jobs:
     runs-on: ubuntu-latest
     env:
       E2E_SHARDS: "4"
+      CONTRIBS: ${{ needs.tier.outputs.contribs }}
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      shards: ${{ steps.plan.outputs.shards }}
     steps:
       - uses: actions/checkout@v5
 
@@ -1593,14 +1611,24 @@ jobs:
           set -euo pipefail
           report=""
           [ -f prior/report.json ] && report="prior/report.json"
+          # A contrib-only change runs just the specs those contribs own.
+          if [ -n "$CONTRIBS" ]; then
+            # shellcheck disable=SC2086 # one argument per contrib
+            E2E_SPECS=$(node scripts/ci-scope.mjs specs $CONTRIBS)
+            export E2E_SPECS
+            echo "contrib-only change ($CONTRIBS): ${E2E_SPECS:-no specs}"
+          fi
           matrix=$(PRIOR_REPORT="$report" SHARDS="$E2E_SHARDS" node test/e2e/support/shard-e2e.mjs)
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "shards=$(echo "$matrix" | jq '.include | length')" >> "$GITHUB_OUTPUT"
 
   # Each shard runs its assigned spec files on its own runner and webServer and
   # emits a per-shard Playwright JSON report.
   e2e-shard:
     name: e2e fast shard ${{ matrix.shard }}
     needs: [tier, e2e-distribute]
+    # No shards: the change's contribs own no spec.
+    if: needs.e2e-distribute.outputs.shards != '0'
     permissions:
       contents: read
       actions: write   # fail fast: cancel the run
@@ -1716,12 +1744,20 @@ jobs:
           MATRIX: ${{ needs.e2e-distribute.outputs.matrix }}
           SHARDS_RESULT: ${{ needs.e2e-shard.result }}
           DISTRIBUTE_RESULT: ${{ needs.e2e-distribute.result }}
+          SHARDS: ${{ needs.e2e-distribute.outputs.shards }}
+          CONTRIBS: ${{ needs.tier.outputs.contribs }}
         run: |
           set -euo pipefail
           # A cancelled distribute publishes no matrix, so there are no shards to
           # attribute a result to.
           if [ -z "${MATRIX:-}" ]; then
             echo "distribute=$DISTRIBUTE_RESULT published no matrix — nothing to report"
+            exit 0
+          fi
+          if [ "$SHARDS" = 0 ]; then
+            printf 'The change touches only contribs %s, which own no e2e spec.\n' "$CONTRIBS" > comment.md
+            node scripts/ci-report.mjs post --section e2e-fast --status skip \
+              --summary "e2e fast — no spec covers $CONTRIBS" --body comment.md --labels "$LABELS"
             exit 0
           fi
           # GitHub exposes only the aggregate result on `needs`, so per-shard pass/fail
@@ -1781,6 +1817,7 @@ jobs:
           shards=$(echo "$MATRIX" | jq '.include | length')
           if [ "$SHARDS_RESULT" = "success" ] && [ "$DISTRIBUTE_RESULT" = "success" ]; then
             status=pass; summary="e2e fast — $shards/$shards shards pass"
+            [ -n "$CONTRIBS" ] && summary="$summary (only the specs of $CONTRIBS)"
           else
             status=fail; summary="e2e fast — $(cat shard-count) failing test(s)"
           fi
@@ -1804,6 +1841,10 @@ jobs:
           # for this SHA, so cancellation passes the gate.
           if [ "${{ needs.e2e-distribute.result }}" = "cancelled" ] || [ "${{ needs.e2e-shard.result }}" = "cancelled" ]; then
             echo "e2e cancelled (run superseded) — deferring to the replacement run"
+            exit 0
+          fi
+          if [ "${{ needs.e2e-distribute.result }}" = "success" ] && [ "${{ needs.e2e-distribute.outputs.shards }}" = "0" ]; then
+            echo "no e2e spec covers this contrib-only change"
             exit 0
           fi
           if [ "${{ needs.e2e-shard.result }}" != "success" ] || [ "${{ needs.e2e-distribute.result }}" != "success" ]; then
@@ -1848,13 +1889,56 @@ jobs:
   # contention, in which case those files run together instead of the whole suite
   # filtered to the pattern. `flake-runner: vitest` runs a unit test instead
   # (scripts/flake-focus-vitest.sh), in the same report shape.
-  flake-focus:
-    name: flake focus (targeted ×20)
-    if: contains(github.event.pull_request.labels.*.name, 'flake-check')
+  # `flake-shards: <n>` runs the whole experiment on n runners at once; the
+  # `flake-focus` job below merges them into one verdict.
+  flake-plan:
+    name: flake plan (shards)
+    if: contains(github.event.pull_request.labels.*.name, 'flake-check') || contains(github.event.pull_request.labels.*.name, 'e2e-full-flake-check')
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pull-requests: write   # to post/update the sticky flake-verdict comment
+    outputs:
+      fast_shards: ${{ steps.fast.outputs.shard_list }}
+      fast_count: ${{ steps.fast.outputs.shards }}
+      full_shards: ${{ steps.full.outputs.shard_list }}
+      full_count: ${{ steps.full.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: fast target
+        id: fast
+        if: contains(github.event.pull_request.labels.*.name, 'flake-check')
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: .github/scripts/flake-focus-pattern.sh
+      - name: full target
+        id: full
+        if: contains(github.event.pull_request.labels.*.name, 'e2e-full-flake-check')
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          FULL_TARGET: "1"
+        run: .github/scripts/flake-focus-pattern.sh
+
+  flake-focus-shard:
+    name: flake focus shard
+    needs: flake-plan
+    if: contains(github.event.pull_request.labels.*.name, 'flake-check')
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.flake-plan.outputs.fast_shards) }}
+    permissions:
+      contents: read
+    # The same on every shard; read by the verdict job.
+    outputs:
+      pattern: ${{ steps.pat.outputs.pattern }}
+      specs_run: ${{ steps.pat.outputs.specs_run }}
+      mode: ${{ steps.pat.outputs.mode }}
+      runner: ${{ steps.pat.outputs.runner }}
+      repro: ${{ steps.pat.outputs.repro }}
+      knobs: ${{ steps.pat.outputs.knobs }}
+      repro_sha: ${{ steps.repro.outputs.sha }}
+      repro_hooks: ${{ steps.repro.outputs.hooks }}
     env:
       # One absolute path so the writer (inside `nix develop`) and the reader name
       # the same file regardless of working directory.
@@ -1888,7 +1972,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           REPRO: ${{ steps.pat.outputs.repro }}
-        run: node scripts/flake-repro.mjs fetch "$REPRO" "$RUNNER_TEMP/flake-repro"
+        run: |
+          node scripts/flake-repro.mjs fetch "$REPRO" "$RUNNER_TEMP/flake-repro"
+          # The verdict job checks every shard fetched the same script.
+          cp "$RUNNER_TEMP/flake-repro/meta.json" flake-repro-meta.json
 
       - name: apply the repro patch
         if: steps.repro.outputs.dir != ''
@@ -1980,30 +2067,85 @@ jobs:
           pkill -f 'scooter-e2e-pg' 2>/dev/null || true
           nix develop --command "$GITHUB_WORKSPACE/.github/scripts/flake-focus-run.sh" run || true
 
+      # Small, so the verdict job downloads reports without the traces.
+      - name: upload this shard's reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flake-fast-reports-${{ matrix.shard }}
+          path: |
+            flake-report.json
+            flake-baseline.json
+            flake-repro-meta.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+      # always() so the trace.zip survives a cancelled or retried job.
+      - name: upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flake-focus-results-${{ matrix.shard }}
+          path: |
+            test-results/
+            flake-report.json
+            flake-baseline.json
+            test-results-control/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  # Merges the shards into one verdict and posts it; this is the gated job.
+  flake-focus:
+    name: flake focus (targeted ×20)
+    needs: [flake-plan, flake-focus-shard]
+    # !cancelled(): a cancelled run has no report, and its comment would
+    # overwrite a good verdict in the shared comment.
+    if: "!cancelled() && contains(github.event.pull_request.labels.*.name, 'flake-check')"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write   # to post/update the sticky flake-verdict comment
+    env:
+      PLAYWRIGHT_JSON_OUTPUT_NAME: ${{ github.workspace }}/flake-report.json
+    steps:
+      - uses: actions/checkout@v5
+      # A shard that died before uploading leaves nothing to match; the merge says so.
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: flake-fast-reports-*
+          path: shards
+
+      - name: merge the shards
+        id: merge
+        env:
+          SHARDS: ${{ needs.flake-plan.outputs.fast_count || 1 }}
+        run: .github/scripts/flake-focus-merge.sh shards "$SHARDS"
+
       # An edited comment means the sides ran different scripts.
       - name: the repro script was not edited during the run
         id: repro_verify
-        if: "!cancelled() && steps.repro.outputs.dir != ''"
+        if: steps.merge.outputs.repro_dir != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node scripts/flake-repro.mjs verify "$RUNNER_TEMP/flake-repro"
+          REPRO_DIR: ${{ steps.merge.outputs.repro_dir }}
+        run: node scripts/flake-repro.mjs verify "$REPRO_DIR"
 
       - name: flake verdict comment
-        # !cancelled(): a cancelled run has no report, and its comment would
-        # overwrite a good verdict in the shared comment.
-        if: "!cancelled() && github.event_name == 'pull_request' && steps.repro_verify.outcome != 'failure'"
+        id: summary
+        if: "github.event_name == 'pull_request' && steps.repro_verify.outcome != 'failure'"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR: ${{ github.event.pull_request.number }}
-          REPRO: ${{ steps.pat.outputs.repro }}
-          REPRO_SHA: ${{ steps.repro.outputs.sha }}
-          REPRO_HOOKS: ${{ steps.repro.outputs.hooks }}
-          FLAKE_KNOBS: ${{ steps.pat.outputs.knobs }}
+          REPRO: ${{ needs.flake-focus-shard.outputs.repro }}
+          REPRO_SHA: ${{ needs.flake-focus-shard.outputs.repro_sha }}
+          REPRO_HOOKS: ${{ needs.flake-focus-shard.outputs.repro_hooks }}
+          FLAKE_KNOBS: ${{ needs.flake-focus-shard.outputs.knobs }}
           LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
-          FLAKE_PATTERN: ${{ steps.pat.outputs.pattern }}
-          FLAKE_SPECS: ${{ steps.pat.outputs.specs_run }}
-          FLAKE_MODE: ${{ steps.pat.outputs.mode }}
-          FLAKE_RUNNER: ${{ steps.pat.outputs.runner }}
+          FLAKE_PATTERN: ${{ needs.flake-focus-shard.outputs.pattern }}
+          FLAKE_SPECS: ${{ needs.flake-focus-shard.outputs.specs_run }}
+          FLAKE_MODE: ${{ needs.flake-focus-shard.outputs.mode }}
+          FLAKE_RUNNER: ${{ needs.flake-focus-shard.outputs.runner }}
           HAS_FULL_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'e2e-full-flake-check') }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -2052,20 +2194,6 @@ jobs:
                "this check proved nothing about the flake. See the PR comment."
           exit 1
 
-      # always() so the trace.zip survives a cancelled or retried job.
-      - name: upload artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: flake-focus-results
-          path: |
-            test-results/
-            flake-report.json
-            flake-baseline.json
-            test-results-control/
-          retention-days: 14
-          if-no-files-found: ignore
-
   # ---------------------------------------------------------------------------
   # Focused flake check against the full target, PR opt-in via the
   # `e2e-full-flake-check` label. Same contract as `flake-focus` (`flake-test:` /
@@ -2074,17 +2202,30 @@ jobs:
   # boots, CPU saturation or provisioning contention the full-target flakes live
   # in. Runs on the self-hosted fleet, where those flakes are observed, with lower
   # repeat counts since each repetition costs a real sandbox pod.
-  flake-focus-full:
-    name: flake focus full (k3d, targeted ×5)
+  flake-focus-full-shard:
+    name: flake focus full shard
+    needs: flake-plan
     # Label only, not gated on `cluster-changes`: a flake fix is usually test-only
     # and the path filter would skip it.
     if: contains(github.event.pull_request.labels.*.name, 'e2e-full-flake-check')
     runs-on: [self-hosted, linux, x64, nix]
     # 100 repetitions, run twice, overrun the 360-minute default.
     timeout-minutes: 480
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.flake-plan.outputs.full_shards) }}
     permissions:
       contents: read
-      pull-requests: write   # to post/update the sticky flake-verdict comment
+    # The same on every shard; read by the verdict job.
+    outputs:
+      pattern: ${{ steps.pat.outputs.pattern }}
+      specs_run: ${{ steps.pat.outputs.specs_run }}
+      mode: ${{ steps.pat.outputs.mode }}
+      repro: ${{ steps.pat.outputs.repro }}
+      knobs: ${{ steps.pat.outputs.knobs }}
+      repro_sha: ${{ steps.repro.outputs.sha }}
+      repro_hooks: ${{ steps.repro.outputs.hooks }}
     env:
       # The JSON report the verdict is computed from.
       PLAYWRIGHT_JSON_OUTPUT_NAME: ${{ github.workspace }}/flake-report.json
@@ -2129,7 +2270,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           REPRO: ${{ steps.pat.outputs.repro }}
-        run: nix develop --command node scripts/flake-repro.mjs fetch "$REPRO" "$RUNNER_TEMP/flake-repro"
+        run: |
+          nix develop --command node scripts/flake-repro.mjs fetch "$REPRO" "$RUNNER_TEMP/flake-repro"
+          # The verdict job checks every shard fetched the same script.
+          cp "$RUNNER_TEMP/flake-repro/meta.json" flake-repro-meta.json
 
       # Before bring-up: images build from this tree.
       - name: apply the repro patch
@@ -2244,44 +2388,109 @@ jobs:
           # PR's run script: the base may predate it.
           nix develop --command "$GITHUB_WORKSPACE/.github/scripts/flake-focus-run.sh" run || true
 
+      # Small, so the verdict job downloads reports without the traces.
+      - name: upload this shard's reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flake-full-reports-${{ matrix.shard }}
+          path: |
+            flake-report.json
+            flake-baseline.json
+            flake-repro-meta.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+      # always(): a cancelled run is the one that most needs the trace and sampler.
+      - name: upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flake-focus-full-results-${{ matrix.shard }}
+          path: |
+            test-results/
+            flake-report.json
+            flake-baseline.json
+            test-results-control/
+            /tmp/pf.log
+            /tmp/pf-sandbox.log
+            /tmp/sandbox-edge.log
+            /tmp/cluster-sampler.log
+            /tmp/rollout-hook.log
+            /tmp/platform-logs/
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: tear down k3d
+        if: always()
+        run: nix shell nixpkgs#k3d -c k3d cluster delete scooter-ci || true
+
+  # Merges the full shards into one verdict and posts it; this is the gated job.
+  flake-focus-full:
+    name: flake focus full (k3d, targeted ×5)
+    needs: [flake-plan, flake-focus-full-shard]
+    # !cancelled(): a cancelled run has no report, and its comment would
+    # overwrite a good verdict in the shared comment.
+    if: "!cancelled() && contains(github.event.pull_request.labels.*.name, 'e2e-full-flake-check')"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read          # the nightly window's artifacts
+      pull-requests: write   # to post/update the sticky flake-verdict comment
+    env:
+      PLAYWRIGHT_JSON_OUTPUT_NAME: ${{ github.workspace }}/flake-report.json
+    steps:
+      - uses: actions/checkout@v5
+      # A shard that died before uploading leaves nothing to match; the merge says so.
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: flake-full-reports-*
+          path: shards
+
+      - name: merge the shards
+        id: merge
+        env:
+          SHARDS: ${{ needs.flake-plan.outputs.full_count || 1 }}
+        run: .github/scripts/flake-focus-merge.sh shards "$SHARDS"
+
       - name: the repro script was not edited during the run
         id: repro_verify
-        if: "!cancelled() && steps.repro.outputs.dir != ''"
+        if: steps.merge.outputs.repro_dir != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: nix develop --command node scripts/flake-repro.mjs verify "$RUNNER_TEMP/flake-repro"
+          REPRO_DIR: ${{ steps.merge.outputs.repro_dir }}
+        run: node scripts/flake-repro.mjs verify "$REPRO_DIR"
 
       # Prior evidence: the nightly `e2e-full-report` artifacts say whether this spec
       # is failing on main now, which catches a control that reproduced nothing while
       # main still fails the spec; it does not replace the control, since a nightly's
       # rate includes full-suite contention.
       - name: fetch the nightly e2e-full window (main)
-        if: "!cancelled() && github.event_name == 'pull_request'"
+        if: github.event_name == 'pull_request'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        # gh is in neither the devshell nor the fleet runner image.
-        run: nix shell nixpkgs#gh -c .github/scripts/fetch-e2e-full-window.sh history 5
+        run: .github/scripts/fetch-e2e-full-window.sh history 5
 
       # Same contract as the fast job's comment, but this is the evidence that
       # counts for a flake first seen on `e2e-full`.
       - name: flake verdict comment
-        # !cancelled(): a cancelled run has no report, and its comment would
-        # overwrite a good verdict in the shared comment.
-        if: "!cancelled() && github.event_name == 'pull_request' && steps.repro_verify.outcome != 'failure'"
+        id: summary
+        if: "github.event_name == 'pull_request' && steps.repro_verify.outcome != 'failure'"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR: ${{ github.event.pull_request.number }}
-          REPRO: ${{ steps.pat.outputs.repro }}
-          REPRO_SHA: ${{ steps.repro.outputs.sha }}
-          REPRO_HOOKS: ${{ steps.repro.outputs.hooks }}
-          FLAKE_KNOBS: ${{ steps.pat.outputs.knobs }}
+          REPRO: ${{ needs.flake-focus-full-shard.outputs.repro }}
+          REPRO_SHA: ${{ needs.flake-focus-full-shard.outputs.repro_sha }}
+          REPRO_HOOKS: ${{ needs.flake-focus-full-shard.outputs.repro_hooks }}
+          FLAKE_KNOBS: ${{ needs.flake-focus-full-shard.outputs.knobs }}
           LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
           # Env, not inline `${{ }}`: these come from the PR description.
-          FLAKE_PATTERN: ${{ steps.pat.outputs.pattern }}
-          FLAKE_SPECS: ${{ steps.pat.outputs.specs_run }}
-          FLAKE_MODE: ${{ steps.pat.outputs.mode }}
+          FLAKE_PATTERN: ${{ needs.flake-focus-full-shard.outputs.pattern }}
+          FLAKE_SPECS: ${{ needs.flake-focus-full-shard.outputs.specs_run }}
+          FLAKE_MODE: ${{ needs.flake-focus-full-shard.outputs.mode }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
@@ -2302,22 +2511,19 @@ jobs:
             hist+=(--history "$f")
             hist+=(--history-label "$(cat "$(dirname "$f")/label" 2>/dev/null || true)")
           done < <(find history -name report.json 2>/dev/null | sort)
-          # The redirect sits inside the devshell: the shellHook's banner goes to
-          # the outer stdout and would otherwise land at the top of the comment.
           # The history window is always the default branch's nightly, whatever
           # this PR is based on.
-          nix develop --command bash -c 'node scripts/flake-focus-report.mjs "$@" > flake-comment.md' _ \
-            "$PLAYWRIGHT_JSON_OUTPUT_NAME" \
+          node scripts/flake-focus-report.mjs "$PLAYWRIGHT_JSON_OUTPUT_NAME" \
             --pattern "$FLAKE_PATTERN" --target full --mode "$FLAKE_MODE" \
             --specs "$FLAKE_SPECS" --run-url "$RUN_URL" --history-ref "$DEFAULT_BRANCH" \
-            "${base[@]}" "${hist[@]}" "${repro[@]}"
+            "${base[@]}" "${hist[@]}" "${repro[@]}" > flake-comment.md
           cat flake-comment.md >> "$GITHUB_STEP_SUMMARY"
           # One section of the shared CI comment; advisory per .github/ci-gates.yml,
           # but the gate blocks while it is pending.
           status=pass
           grep -q "STILL reproduces" flake-comment.md && status=fail
           grep -q "no power" flake-comment.md && status=warn
-          nix develop --command node scripts/ci-report.mjs post --section flake-full --status "$status" \
+          node scripts/ci-report.mjs post --section flake-full --status "$status" \
             --summary "$(sed -n 's/^### [^ ]* //p' flake-comment.md | head -1 | grep . || echo 'flake focus (full)')" \
             --body flake-comment.md --labels "$LABELS"
 
@@ -2337,30 +2543,6 @@ jobs:
           echo "::error::The PR's 'flake-test:' pattern matched no test that ran on the" \
                "full target — this check proved nothing about the flake. See the PR comment."
           exit 1
-
-      # always(): a cancelled run is the one that most needs the trace and sampler.
-      - name: upload artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: flake-focus-full-results
-          path: |
-            test-results/
-            flake-report.json
-            flake-baseline.json
-            test-results-control/
-            /tmp/pf.log
-            /tmp/pf-sandbox.log
-            /tmp/sandbox-edge.log
-            /tmp/cluster-sampler.log
-            /tmp/rollout-hook.log
-            /tmp/platform-logs/
-          retention-days: 14
-          if-no-files-found: ignore
-
-      - name: tear down k3d
-        if: always()
-        run: nix shell nixpkgs#k3d -c k3d cluster delete scooter-ci || true
 
   # One section for the whole nixosTest matrix, written by this single job, since
   # concurrent legs would spend the retry budget on each other.

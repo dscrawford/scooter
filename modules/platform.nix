@@ -77,9 +77,34 @@ let
       property of the agent's sandbox, when `sandboxPod` is one child among the
       services.
     '';
+  # Sandbox SYS_ADMIN must be user-namespaced unless explicitly waived.
+  sandboxConfinement = v:
+    if !cfg.sandboxUserNamespace && !cfg.allowUnconfinedSandbox then throw ''
+      scooter.sandboxUserNamespace is off, so every sandbox pod would hold CAP_SYS_ADMIN
+      in the HOST user namespace: effectively root on the node.
+
+      Turn it back on (Kubernetes >= 1.33, a user-namespace-capable runtime, and
+      scooter.sandboxRuntimeClass, e.g. "crun"). On a single-user machine that cannot,
+      set scooter.allowUnconfinedSandbox = true to accept the risk.
+    ''
+    else if cfg.sandboxUserNamespace && cfg.sandboxRuntimeClass == null then throw ''
+      scooter.sandboxUserNamespace needs scooter.sandboxRuntimeClass: under plain runc a
+      user-namespaced sandbox's systemd gets no writable cgroup and never boots.
+
+      Set it to a cgroup-delegating runtime on the cluster (e.g. "crun"; see
+      `kubectl get runtimeclass`). On a single-user machine without one, set
+      scooter.sandboxUserNamespace = false and scooter.allowUnconfinedSandbox = true.
+    ''
+    else v;
   # The ingress targets the UI when it is deployed (it proxies the API on the same
   # origin), else the agent-host directly.
   ingressBackend = if cfg.ui.enable then "ui" else "agent-host";
+
+  # A sandbox holding this audience could pass as agent-host's caller.
+  callerTokenAudience =
+    if builtins.elem "scooter-agent-host-caller" cfg.deployTools.tokenAudiences then
+      throw "scooter.deployTools.tokenAudiences must not contain scooter-agent-host-caller: every sandbox would get a token for agent-host's caller check."
+    else "scooter-agent-host-caller";
 
   # The /agui request body limit scooter.uploads implies ("144m" for the defaults).
   uploadMaxBody = import ./upload-max-body.nix { inherit (cfg.uploads) maxFileBytes maxFilesPerMessage; };
@@ -215,6 +240,13 @@ let
   blockingTools = import ../contrib/blocking-tools.nix { inherit lib; }
     (lib.filterAttrs (_: c: c.enable) config.contribs);
 
+  # Tools whose disclosing results history keeps only a reference of.
+  sensitiveTools = lib.sort lib.lessThan (lib.unique (lib.concatMap (c: c.agent.sensitiveTools)
+    (lib.attrValues (lib.filterAttrs (_: c: c.enable) config.contribs))));
+
+  # Kinds only the broker may raise: it checks `requires`.
+  gatedCardKinds = builtins.attrNames (import ../contrib/card-requires.nix { inherit lib; } config.contribs);
+
   # Deployment hooks plus enabled contribs' (`<contrib>.<id>`), for AGENT_HOOKS_JSON.
   agentHooks =
     let
@@ -233,12 +265,17 @@ let
   # Deployment skill providers plus enabled contribs', for SKILL_PROVIDERS_JSON.
   skillProviders =
     let
-      row = id: p: {
-        inherit id;
-        inherit (p) command description;
-        timeoutSec = p.timeout;
-        waitSec = if p.wait == null then p.timeout else p.wait;
-      };
+      row = id: p:
+        if p.command == null && p.broker == null then
+          throw "skill provider ${id}: set `command` or `broker`"
+        else {
+          inherit id;
+          inherit (p) description;
+          timeoutSec = p.timeout;
+          waitSec = if p.wait == null then p.timeout else p.wait;
+        }
+        // lib.optionalAttrs (p.command != null) { inherit (p) command; }
+        // lib.optionalAttrs (p.broker != null) { brokerPath = p.broker; };
       enabledRows = prefix: ps:
         lib.mapAttrsToList (id: row "${prefix}${id}") (lib.filterAttrs (_: p: p.enable) ps);
     in
@@ -271,7 +308,8 @@ let
   # disabled contrib contributes no row and its relay answers 404.
   contribUserApi = lib.mapAttrs (name: _: { brokerPrefix = "/${name}"; })
     (lib.filterAttrs (_: c: c.enable && c.ui.enable
-      && (lib.any (t: t.api) c.ui.settingsTabs || (c.ui.panel != null && c.ui.panel.api)
+      && (lib.any (t: t.api) c.ui.settingsTabs || (c.ui.panel != null && c.ui.panel.api) || (c.ui.sidebar != null && c.ui.sidebar.api)
+        || (c.ui.threadHeader != null && c.ui.threadHeader.api)
         || lib.any (v: v.api) (lib.attrValues c.ui.views))) config.contribs);
   # The contribs whose broker half hears when a conversation waits on the user, and
   # the route the agent-host posts each pending interrupt to.
@@ -422,6 +460,20 @@ in
               silently on a rollout. Set it unless the requests are truly ephemeral.
             '';
           };
+          inboxPath = mkOption {
+            type = types.nullOr types.str;
+            default = null;
+            example = "/permissions/approvals/inbox";
+            description = ''
+              Where to list every pending request one person owns or may decide, across
+              conversations (POST `{approver}`). The agent-host merges each contrib's list
+              into the Needs attention page, so a named approver can answer a request in a
+              private conversation they cannot open.
+
+              `null` leaves the contrib's requests off that page; they still show in
+              their conversation.
+            '';
+          };
           grantsPrefix = mkOption {
             type = types.nullOr types.str;
             default = null;
@@ -482,17 +534,17 @@ in
         RuntimeClass for the per-conversation sandbox pod (the systemd-PID-1 image).
         A cgroup-delegating runtime (e.g. crun) gives the sandbox's systemd a writable
         cgroup subtree in its OWN private cgroup namespace, so the sandbox runs
-        NON-privileged. Leaving this null runs sandboxes privileged-equivalent under
-        the cluster default runtime — which forces the HOST cgroup namespace and lets a
-        booting sandbox churn the host /kubepods.slice tree (node instability; on a
-        workstation node, a host-session logout). Set to a runtime present on the
-        cluster (`kubectl get runtimeclass`).
+        NON-privileged. Required by `sandboxUserNamespace`, so evaluation fails when it
+        is null unless `allowUnconfinedSandbox` is set; an unconfined sandbox under the
+        cluster default runtime is privileged-equivalent, forces the HOST cgroup
+        namespace and lets a booting sandbox churn the host /kubepods.slice tree (node
+        instability; on a workstation node, a host-session logout). Set to a runtime
+        present on the cluster (`kubectl get runtimeclass`).
       '';
     };
     sandboxUserNamespace = mkOption {
       type = types.bool;
-      default = config.scooter.sandboxRuntimeClass != null;
-      defaultText = literalExpression "config.scooter.sandboxRuntimeClass != null";
+      default = true;
       description = ''
         Run each sandbox pod, and the warm-store seed Job, in its own Kubernetes user
         namespace (`hostUsers: false`) with an unmasked /proc (`procMount: Unmasked`).
@@ -501,11 +553,23 @@ in
         build sandbox (see `devEnvNix.autoBuildSandbox`). Needs Kubernetes >= 1.33,
         a runtime with user-namespace support (containerd >= 2.0 or CRI-O, with
         runc >= 1.2 or crun >= 1.9), and volumes on a filesystem that supports
-        idmapped mounts (ext4, xfs, btrfs, tmpfs, overlayfs). On by default when
-        `sandboxRuntimeClass` is set, since systemd needs that runtime class to delegate
-        a writable cgroup to the user-namespaced pod. crun is one such runtime; any
-        runtime class that does this works. Plain runc (no runtime class) does not, so
-        leave this off without one.
+        idmapped mounts (ext4, xfs, btrfs, tmpfs, overlayfs). It also needs
+        `sandboxRuntimeClass`, since plain runc gives a user-namespaced systemd no
+        writable cgroup; evaluation fails without one. The agent-host refuses to start
+        on a cluster older than 1.33. Turning this off needs `allowUnconfinedSandbox`.
+      '';
+    };
+    allowUnconfinedSandbox = mkOption {
+      type = types.bool;
+      default = false;
+      description = ''
+        DANGEROUS. Allow sandbox pods without a user namespace
+        (`sandboxUserNamespace = false`). The sandbox's systemd needs CAP_SYS_ADMIN,
+        which then applies to the HOST user namespace: any code in any conversation
+        effectively has root on the node. Evaluation and agent-host startup both
+        fail on an unconfined sandbox unless this is set. Only for a single-user
+        machine whose cluster cannot run user namespaces, such as k3d on a Docker
+        that itself runs in a user namespace.
       '';
     };
     sandboxGpuResource = mkOption {
@@ -1313,6 +1377,30 @@ in
           `enforce` is on, a mismatch or rejection is only logged ("auth would reject").
         '';
       };
+      callerAuth = mkOption {
+        type = types.enum [ "off" "log" "enforce" ];
+        default = "log";
+        description = ''
+          How agent-host checks that a request came from the conversation router or
+          conversation-controller, which present a projected ServiceAccount token
+          (audience `scooter-agent-host-caller`), before it trusts the request's
+          identity headers. Without it, anything that reaches an agent-host pod past
+          the NetworkPolicy can claim to be any user. `log` counts unauthenticated
+          requests in `scooter_agent_host_caller_auth_total` and warns, but serves
+          them. `enforce` refuses them with 401 (503 while TokenReview is down for a
+          token it has not seen). Roll out `log` first, so the router and controller
+          send tokens before agent-host requires them. Callers admitted through
+          `networkPolicy.agentHostExtraIngress` must be in `callerServiceAccounts`.
+        '';
+      };
+      callerServiceAccounts = mkOption {
+        type = types.listOf types.str;
+        default = [ "conversation-router" "conversation-controller" ];
+        description = ''
+          ServiceAccounts in the platform namespace that may call agent-host
+          directly, checked under `callerAuth`.
+        '';
+      };
       enforce = mkOption {
         type = types.bool;
         default = true;
@@ -1352,8 +1440,9 @@ in
           The router signs a short-lived assertion for each user it proves (a browser
           session, or a user named by the webhooks service), the agent-host relays it
           with an approval answer, and the broker refuses any relayed `approver` the
-          assertion does not name. Without it the broker trusts the approver the
-          agent-host sends. Requires `enforce`, since only the enforcing router mints.
+          assertion does not name. Required with `enforce` (the render fails without
+          it), and only allowed with it, since only the enforcing router mints. With
+          `enforce = false` the broker trusts the approver the agent-host sends.
 
           kubectl create secret generic <name> --from-literal=secret=$(openssl rand -hex 32)
         '';
@@ -1674,6 +1763,10 @@ in
             Per-user opt-outs from deployment hooks marked `userCanDisable`, set in the settings
             page and read when a conversation's bridge is built.'';
         };
+        user_hooks = {
+          writers = [ "agent-host" ];
+          note = "Users' own hooks, run after the deployment's in their conversations.";
+        };
         user_ui_settings = {
           writers = [ "agent-host" ];
           note = ''
@@ -1731,7 +1824,7 @@ in
     {
       # Both guards are forced from the namespace name because every render produces
       # it, and both return it unchanged unless the mistake is present.
-      namespaces.${shipGate (legacyRoot cfg.namespace)} = {
+      namespaces.${shipGate (legacyRoot (sandboxConfinement cfg.namespace))} = {
         metadata.name = cfg.namespace;
       };
 
@@ -1882,6 +1975,11 @@ in
                   # Subagent creation goes through the router.
                   { name = "CONVERSATION_ROUTER_URL"; value = "http://agent-host.${cfg.namespace}.svc.cluster.local:8080"; }
                   { name = "CONVERSATION_ROUTER_TOKEN_PATH"; value = "/var/run/secrets/conversation-router/token"; }
+                  # Only these callers' identity headers are trusted; see scooter.auth.callerAuth.
+                  { name = "CALLER_AUTH_MODE"; value = cfg.auth.callerAuth; }
+                  { name = "CALLER_TOKEN_AUDIENCE"; value = callerTokenAudience; }
+                  { name = "CALLER_SERVICE_ACCOUNTS";
+                    value = lib.concatMapStringsSep "," (sa: "system:serviceaccount:${cfg.namespace}:${sa}") cfg.auth.callerServiceAccounts; }
                   # emptyDir hot cache of the AG-UI event log; the durable record is the
                   # history mirror.
                   { name = "LOCAL_STATE_PATH"; value = "/var/lib/agent-host/conversations"; }
@@ -1917,6 +2015,9 @@ in
                       { name = "SANDBOX_WORKSPACE_AUTO_MAX_STORAGE"; value = wsv.autoMaxStorage; }))
                 ++ lib.optional cfg.sandboxUserNamespace
                   { name = "SANDBOX_USER_NAMESPACE"; value = "1"; }
+                ++ lib.optional cfg.allowUnconfinedSandbox
+                  # Without it the agent-host refuses to start an unconfined sandbox.
+                  { name = "SANDBOX_ALLOW_UNCONFINED"; value = "1"; }
                 ++ lib.optional (cfg.retentionMaxAgeMs > 0)
                   # Auto-delete unstarred conversations inactive past the window (absent
                   # unless a deployment opts in).
@@ -2068,12 +2169,21 @@ in
                 ++ lib.optional (agentHooks != [ ])
                   # Conversation hooks the agent-host runs in each sandbox.
                   { name = "AGENT_HOOKS_JSON"; value = builtins.toJSON agentHooks; }
+                ++ lib.optional (cfg.broker.enable && (config.contribs.tour.enable or false))
+                  # Where `when: getting-started` hooks learn which conversation is the tour's.
+                  { name = "GETTING_STARTED_PATH"; value = "/tour/getting-started"; }
                 ++ lib.optional (skillProviders != [ ])
                   { name = "SKILL_PROVIDERS_JSON"; value = builtins.toJSON skillProviders; }
                 ++ [ { name = "AGENT_HOOKS_MAX_STOP_BLOCKS"; value = toString cfg.agent.maxStopBlocks; } ]
                 ++ lib.optional (blockingTools != { })
                   # Agent tools that block on the user's answer, tool -> { kind, title, dismissed }.
                   { name = "BLOCKING_TOOLS_JSON"; value = builtins.toJSON blockingTools; }
+                ++ lib.optional (sensitiveTools != [ ])
+                  # Tools whose results history keeps only a reference of.
+                  { name = "SENSITIVE_TOOLS_JSON"; value = builtins.toJSON sensitiveTools; }
+                ++ lib.optional (gatedCardKinds != [ ])
+                  # Kinds an agent may not raise itself.
+                  { name = "GATED_CARD_KINDS_JSON"; value = builtins.toJSON gatedCardKinds; }
                 ++ lib.optional (linkTypeAliases != { })
                   # Canonical resourceType per source, so links upsert onto one row.
                   { name = "LINK_TYPE_ALIASES_JSON"; value = builtins.toJSON linkTypeAliases; }
@@ -2168,7 +2278,7 @@ in
                 ] ++ lib.optional (cfg.postgres.directSslmode != null)
                   { name = "AGENT_HOST_DB_LISTEN_SSLMODE"; value = cfg.postgres.directSslmode; }))
                 ++ cfg.contribDbEnv."agent-host"
-                # Roles gate the Admin Area and its role-member API.
+                # Roles gate Users and Roles and the role-member API.
                 ++ [ { name = "SCOOTER_ROLES"; value = cfg.rolesJson; } ];
                 volumeMounts = [
                   # Per-pod hot history cache.

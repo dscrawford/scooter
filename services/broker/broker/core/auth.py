@@ -118,11 +118,16 @@ async def _relayed_approver(request: Request) -> object:
 
 async def _check_user_assertion(request: Request, username: str) -> None:
     """403 unless a relayed approver comes with a router assertion vouching for it."""
-    if not settings.user_assertion_secret:
-        return
     approver = await _relayed_approver(request)
     if approver is None:
         return
+    if not settings.user_assertion_secret:
+        if not settings.user_assertion_required:
+            return
+        # Fail closed: without the key nobody can prove who approved.
+        logger.error("refused a relayed approver: USER_ASSERTION_SECRET is unset",
+                     extra={"service_account": username})
+        raise HTTPException(status_code=403, detail="approver not proven")
     try:
         asserted = verify_user_assertion(
             request.headers.get(USER_ASSERTION_HEADER, "").strip(), settings.user_assertion_secret)
@@ -139,6 +144,12 @@ async def authenticate(request: Request) -> Identity:
     """FastAPI dependency: validate the Bearer SA token and return Identity."""
     token = _bearer(request)
     username = await _review(token)
+
+    # Control plane acting for one conversation, as on the MCP endpoint.
+    if username in _mcp_callers():
+        acting = _control_plane_identity(request, username)
+        if acting is not None:
+            return acting
 
     relayed_user = _relayed_user(request, username)
 
@@ -188,6 +199,28 @@ def _mcp_callers() -> set[str]:
     return {s.strip() for s in settings.mcp_caller_service_accounts.split(",") if s.strip()}
 
 
+def _control_plane_identity(request: Request, username: str) -> Identity | None:
+    """The conversation a control-plane caller's token names; None without a token, 403 on a bad one."""
+    conv_token = request.headers.get(CONV_TOKEN_HEADER, "").strip()
+    if not conv_token:
+        return None
+    try:
+        verified = verify_conv_token(conv_token, settings.conv_token_secret)
+    except ConvTokenError as exc:
+        # The reason goes to the log only, never the 403 body.
+        logger.warning(
+            "rejected a control-plane conversation token",
+            extra={"service_account": username, "reason": str(exc)},
+        )
+        raise HTTPException(status_code=403, detail="invalid conversation token") from exc
+    return Identity(
+        conversation_id=verified.conversation_id,
+        namespace=settings.sandbox_namespace,
+        service_account=username,
+        owner=verified.owner,
+    )
+
+
 async def authenticate_mcp(request: Request) -> Identity:
     """FastAPI dependency for the MCP endpoint, returning an Identity whose conversation_id is bound to the presented credentials."""
     token = _bearer(request)
@@ -195,8 +228,8 @@ async def authenticate_mcp(request: Request) -> Identity:
 
     # Control plane: an allowlisted caller acting for the conversation its token names.
     if username in _mcp_callers():
-        conv_token = request.headers.get(CONV_TOKEN_HEADER, "").strip()
-        if not conv_token:
+        acting = _control_plane_identity(request, username)
+        if acting is None:
             raise HTTPException(
                 status_code=403,
                 detail=(
@@ -204,21 +237,7 @@ async def authenticate_mcp(request: Request) -> Identity:
                     f"{CONV_TOKEN_HEADER}"
                 ),
             )
-        try:
-            verified = verify_conv_token(conv_token, settings.conv_token_secret)
-        except ConvTokenError as exc:
-            # The reason goes to the log only, never the 403 body.
-            logger.warning(
-                "rejected an MCP conversation token",
-                extra={"service_account": username, "reason": str(exc)},
-            )
-            raise HTTPException(status_code=403, detail="invalid conversation token") from exc
-        return Identity(
-            conversation_id=verified.conversation_id,
-            namespace=settings.sandbox_namespace,
-            service_account=username,
-            owner=verified.owner,
-        )
+        return acting
 
     # The sandbox itself: the SA name is the binding.
     conversation_id = sandbox_id(username, settings.sandbox_namespace)

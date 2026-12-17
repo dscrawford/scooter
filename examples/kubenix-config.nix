@@ -18,7 +18,7 @@
     # `kubectl create secret generic agent-conv-token-secret --from-literal=secret=$(openssl rand -hex 32)`.
     convTokenSecret = "agent-conv-token-secret";
 
-    # `admin` sees the Admin Area; others are named `role:<name>`.
+    # `admin` sees Users and Roles; others are named `role:<name>`.
     roles = {
       admin.members = [ "admin@example.com" ];
       approvers = {
@@ -33,6 +33,9 @@
 
     # The dummy agent lets this example render without cloud config.
     fakeAgent = true;
+
+    # Required by the default user-namespaced sandbox: a cgroup-delegating runtime.
+    sandboxRuntimeClass = "crun";
 
     # The scheduler reserves the full request per sandbox, so size this down on
     # small clusters.
@@ -135,6 +138,8 @@
 
     # The router confirms each browser session with the same auth service.
     auth.sessionCheckUrl = "https://auth.example.com/verify";
+    # The broker refuses approvals the router hasn't signed.
+    auth.userAssertionSecret = "agent-user-assertion-secret";
 
     # Pre-warms overlay-upper PVCs so a fresh conversation finds common tools built.
     warmStore = {
@@ -281,6 +286,12 @@
     commits.enable = true;
     # Per-user SSH key: a broker-backed ssh-agent in each sandbox, a Settings tab.
     ssh.enable = true;
+    # Coachmarks: the agent points at a part of the app.
+    tour.enable = true;
+    # Agents propose personal skills; the user approves each on a card.
+    selfconfig.enable = true;
+    # Opens a settings tab as a card in a sealed conversation.
+    settings.enable = true;
     # Personal API keys: a Settings tab and a webhooks endpoint.
     apikeys.enable = true;
     # Per-user skill sources, installed into each sandbox; a Settings tab.

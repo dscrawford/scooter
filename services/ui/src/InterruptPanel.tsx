@@ -41,6 +41,24 @@ export function requestOf(intr: PendingInterrupt): { kind: string; data: unknown
   return typeof kind === "string" && kind ? { kind, data: intr.metadata?.data } : undefined;
 }
 
+/** Where the request's card is drawn. */
+export function placementOf(intr: PendingInterrupt): "approvals" | "thread" | "overlay" {
+  const kind = requestOf(intr)?.kind;
+  return (kind && contribInterruptRenderers()[kind]?.placement) || "approvals";
+}
+
+/** Whether the request's card is drawn in the thread. */
+export const inThread = (intr: PendingInterrupt): boolean => placementOf(intr) === "thread";
+
+/** Whether the request's card is drawn over the app. */
+export const inOverlay = (intr: PendingInterrupt): boolean => placementOf(intr) === "overlay";
+
+/** The interrupts Approvals shows: neither thread nor overlay cards. */
+export function useApprovalInterrupts(): ReturnType<typeof useConversationInterrupts> {
+  const all = useConversationInterrupts();
+  return { ...all, interrupts: all.interrupts.filter((i) => placementOf(i) === "approvals") };
+}
+
 /** The contrib name and requestId an approval interrupt carries in its metadata, or
  *  undefined for a non-approval interrupt (exported for unit testing). */
 export function approvalOf(intr: PendingInterrupt): { contrib: string; requestId: string } | undefined {
@@ -271,6 +289,7 @@ function InterruptView({
   answer,
   conversationId,
   baseUrl,
+  onlyIfAllowed = false,
 }: {
   intr: PendingInterrupt;
   view: ApprovalView;
@@ -279,6 +298,8 @@ function InterruptView({
   /** Undefined before the server creates the conversation. */
   conversationId: MaybeConversationId;
   baseUrl: string;
+  /** Draw nothing until the host says this viewer may answer. */
+  onlyIfAllowed?: boolean;
 }) {
   const options = optionsOf(intr);
   const approval = approvalOf(intr);
@@ -289,6 +310,7 @@ function InterruptView({
   const blocked = blockedFor(gating, canApprove);
   // The host withdraws it too and tells the agent.
   if (isGone(canApprove)) return null;
+  if (onlyIfAllowed && approval && canApprove?.canApprove !== true) return null;
 
   const choose = (optionId: string, result?: Record<string, unknown>) => {
     if (blocked?.optionId === optionId) return;
@@ -340,7 +362,7 @@ function InterruptView({
  * e2e specs select by, and renders nothing when no interrupt is pending.
  */
 export function InterruptList() {
-  const { interrupts: pending, conversationId, baseUrl, syncing } = useConversationInterrupts();
+  const { interrupts: pending, conversationId, baseUrl, syncing } = useApprovalInterrupts();
   const { submitting, answer } = useAnswer();
   const focused = useFocusedApproval();
 
@@ -385,13 +407,103 @@ export function InterruptList() {
   );
 }
 
+/** Thread-placed cards, drawn below the messages. */
+export function ThreadInterrupts() {
+  const { interrupts, conversationId, baseUrl, syncing } = useConversationInterrupts();
+  const { submitting, answer } = useAnswer();
+  const cards = interrupts.filter(inThread);
+  if (cards.length === 0) return null;
+  return (
+    <div data-testid="thread-interrupts" className="flex flex-col gap-3">
+      {cards.map((intr) => (
+        <InterruptView
+          key={intr.id}
+          intr={intr}
+          view="detail"
+          busy={submitting === intr.id || syncing}
+          answer={answer}
+          conversationId={conversationId}
+          baseUrl={baseUrl}
+        />
+      ))}
+    </div>
+  );
+}
+
+/** One line naming what a thread card asks: its question if the data has one, else its heading. */
+export function openQuestionText(intr: PendingInterrupt): string {
+  const data = requestOf(intr)?.data as { question?: unknown; questions?: Array<{ question?: unknown }> } | undefined;
+  const q = typeof data?.question === "string" ? data.question : data?.questions?.[0]?.question;
+  const text = typeof q === "string" && q.trim() ? q : (intr.message ?? "");
+  return text.trim().split("\n")[0] ?? "";
+}
+
+/** A chip above the composer while a thread card is scrolled out of view; clicking it scrolls back. */
+export function OpenQuestionChip() {
+  const { interrupts } = useConversationInterrupts();
+  const cards = interrupts.filter(inThread);
+  const [hidden, setHidden] = useState(false);
+  const open = cards.length > 0;
+
+  useEffect(() => {
+    if (!open) return;
+    const el = document.querySelector('[data-testid="thread-interrupts"]');
+    if (!el) return;
+    const io = new IntersectionObserver(([e]) => setHidden(!e?.isIntersecting), { threshold: 0.1 });
+    io.observe(el);
+    return () => io.disconnect();
+  }, [open, cards.length]);
+
+  if (!open || !hidden) return null;
+  const text = openQuestionText(cards[0]!);
+  return (
+    <button
+      type="button"
+      data-testid="open-question-chip"
+      onClick={() =>
+        document.querySelector('[data-testid="thread-interrupts"]')?.scrollIntoView({ behavior: "smooth", block: "center" })
+      }
+      className="absolute -top-12 left-0 z-10 flex max-w-[40%] items-center gap-1.5 rounded-full border border-status-question/50 bg-background px-3 py-1.5 text-sm shadow-sm hover:bg-accent"
+    >
+      <span className="size-2 shrink-0 rounded-full bg-status-question" aria-hidden />
+      <span className="shrink-0 font-medium">Open question{cards.length > 1 ? `s (${cards.length})` : ""}:</span>
+      <span className="truncate text-muted-foreground">{text}</span>
+    </button>
+  );
+}
+
+/** Overlay cards, for a viewer who may answer them. */
+export function OverlayInterrupts() {
+  const { interrupts, conversationId, baseUrl, syncing } = useConversationInterrupts();
+  const { submitting, answer } = useAnswer();
+  const cards = interrupts.filter(inOverlay);
+  if (cards.length === 0) return null;
+  return createPortal(
+    <div data-testid="overlay-interrupts" className="fixed right-4 bottom-4 z-50 flex max-w-sm flex-col gap-3">
+      {cards.map((intr) => (
+        <InterruptView
+          key={intr.id}
+          intr={intr}
+          view="detail"
+          busy={submitting === intr.id || syncing}
+          answer={answer}
+          conversationId={conversationId}
+          baseUrl={baseUrl}
+          onlyIfAllowed
+        />
+      ))}
+    </div>,
+    document.body,
+  );
+}
+
 /**
  * The detail view of the request the user opened, drawn over the whole page so a large
  * request has room. Keeps the app mounted underneath, so closing it loses no scroll or
  * draft. Mounted wherever the conversation area is, so it also prunes stale focus and drafts.
  */
 export function ApprovalDetail() {
-  const { interrupts: pending, conversationId, baseUrl, syncing } = useConversationInterrupts();
+  const { interrupts: pending, conversationId, baseUrl, syncing } = useApprovalInterrupts();
   const { submitting, answer } = useAnswer();
   const focused = useFocusedApproval();
   const ids = pending.map((p) => p.id).join("\n");

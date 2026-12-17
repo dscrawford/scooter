@@ -20,7 +20,10 @@ import {
   contribLinkProviders,
   contribSettingsTabs,
   contribInterruptRenderers,
+  contribAnchors,
   contribPanels,
+  contribSidebar,
+  contribThreadHeaders,
   contribMarkdownFences,
   contribViews,
 } from "./contribManifest.js";
@@ -230,7 +233,7 @@ describe("the app no longer hardcodes a contrib's row", () => {
 });
 
 describe("settings tabs", () => {
-  const TAB = { contrib: "echo", label: "Echo", order: 60, entry: "echo/ui/SettingsTab.tsx" };
+  const TAB = { contrib: "echo", label: "Echo", section: "integrations", order: 60, entry: "echo/ui/SettingsTab.tsx" };
 
   it("keeps a well-formed row, keyed by its id", async () => {
     serve({ settingsTabs: { echo: TAB, "echo-more": { ...TAB, label: "More" } } });
@@ -244,6 +247,8 @@ describe("settings tabs", () => {
         echo: TAB,
         "no-label": { ...TAB, label: "" },
         "no-order": { ...TAB, order: "60" },
+        "no-section": { ...TAB, section: undefined },
+        "both-places": { ...TAB, parent: "skills" },
         "Bad_Id": TAB,
         // An entry outside the declaring contrib's ui/ could load another contrib's module.
         "foreign-entry": { ...TAB, entry: "aws/ui/SettingsTab.tsx" },
@@ -252,6 +257,14 @@ describe("settings tabs", () => {
     });
     await loadContribManifest();
     expect(Object.keys(contribSettingsTabs())).toEqual(["echo"]);
+  });
+
+  it("keeps a row drawn inside a built-in, with no section", async () => {
+    // The eval writes the unused one of section and parent as null.
+    serve({ settingsTabs: { echo: { ...TAB, section: null, parent: "skills" } } });
+    await loadContribManifest();
+    const { section: _, ...rest } = TAB;
+    expect(contribSettingsTabs()).toEqual({ echo: { ...rest, parent: "skills" } });
   });
 
   it("is empty when the manifest has no settingsTabs key", async () => {
@@ -267,7 +280,21 @@ describe("interrupt renderers", () => {
   it("keeps a well-formed row, keyed by its request kind", async () => {
     serve({ interruptRenderers: { "ask-user.questions": CARD } });
     await loadContribManifest();
-    expect(contribInterruptRenderers()).toEqual({ "ask-user.questions": CARD });
+    expect(contribInterruptRenderers()).toEqual({ "ask-user.questions": { ...CARD, placement: "approvals" } });
+  });
+
+  it("keeps a thread or overlay placement and reads anything else as the Approvals tab", async () => {
+    serve({
+      interruptRenderers: {
+        "ask-user.inline": { ...CARD, placement: "thread" },
+        "ask-user.over": { ...CARD, placement: "overlay" },
+        "ask-user.odd": { ...CARD, placement: "sidebar" },
+      },
+    });
+    await loadContribManifest();
+    const r = contribInterruptRenderers();
+    expect([r["ask-user.inline"]?.placement, r["ask-user.over"]?.placement, r["ask-user.odd"]?.placement])
+      .toEqual(["thread", "overlay", "approvals"]);
   });
 
   it("drops a row outside its contrib's namespace or ui/, without costing its neighbours", async () => {
@@ -325,13 +352,61 @@ describe("panels and markdown fences", () => {
   });
 });
 
+describe("sidebar items", () => {
+  const ITEM = { contrib: "tour", label: "Getting started", order: 100, entry: "tour/ui/SidebarItem.tsx" };
+
+  it("keeps well-formed rows and drops one naming another contrib's module", async () => {
+    serve({ sidebar: { tour: ITEM, aws: ITEM, echo: { ...ITEM, entry: "echo/../aws/ui/X.tsx" } } });
+    await loadContribManifest();
+    expect(contribSidebar()).toEqual({ tour: ITEM });
+  });
+
+  it("is empty when the manifest has no sidebar key", async () => {
+    serve({});
+    await loadContribManifest();
+    expect(contribSidebar()).toEqual({});
+  });
+});
+
+describe("thread headers", () => {
+  const ITEM = { contrib: "tour", label: "Welcome", order: 100, entry: "tour/ui/Welcome.tsx" };
+
+  it("keeps well-formed rows and drops one naming another contrib's module", async () => {
+    serve({ threadHeaders: { tour: ITEM, aws: ITEM } });
+    await loadContribManifest();
+    expect(contribThreadHeaders()).toEqual({ tour: ITEM });
+  });
+
+  it("is empty when the manifest has no threadHeaders key", async () => {
+    serve({});
+    await loadContribManifest();
+    expect(contribThreadHeaders()).toEqual({});
+  });
+});
+
 describe("views", () => {
   const ROADMAP = { contrib: "demo", label: "Roadmap", order: 100, entry: "demo/ui/Roadmap.tsx" };
 
-  it("keeps a well-formed view", async () => {
-    serve({ views: { roadmap: ROADMAP } });
+  it("keeps a well-formed view, listed in the switcher unless it says otherwise", async () => {
+    serve({ views: { roadmap: ROADMAP, link: { ...ROADMAP, switcher: false } } });
     await loadContribManifest();
-    expect(contribViews()).toEqual({ roadmap: ROADMAP });
+    expect(contribViews()).toEqual({ roadmap: { ...ROADMAP, switcher: true }, link: { ...ROADMAP, switcher: false } });
+  });
+
+  it("keeps a view's badge only when it is the view's own contrib module", async () => {
+    serve({
+      views: {
+        roadmap: { ...ROADMAP, badge: "demo/ui/useCount.tsx" },
+        foreign: { ...ROADMAP, badge: "other/ui/useCount.tsx" },
+        none: { ...ROADMAP, badge: null },
+      },
+    });
+    await loadContribManifest();
+    const views = contribViews();
+    expect(views.roadmap.badge).toBe("demo/ui/useCount.tsx");
+    expect(views.foreign).toBeDefined();
+    expect("badge" in views.foreign).toBe(false);
+    expect("badge" in views.none).toBe(false);
   });
 
   it("drops a view with a bad id, another contrib's module or no order", async () => {
@@ -351,5 +426,37 @@ describe("views", () => {
     serve({});
     await loadContribManifest();
     expect(contribViews()).toEqual({});
+  });
+});
+
+describe("anchors", () => {
+  const REVEAL = { route: "settings/ssh", drawer: null, panelTab: null };
+
+  it("keeps a core and a contrib row", async () => {
+    serve({
+      anchors: {
+        composer: { contrib: null, label: "Message box", description: "Write here.", reveal: { route: "chat", drawer: null, panelTab: null } },
+        "settings.ssh": { contrib: "ssh", label: "SSH key settings", description: "", reveal: REVEAL },
+      },
+    });
+    await loadContribManifest();
+    expect(contribAnchors()).toEqual({
+      composer: { contrib: null, label: "Message box", description: "Write here.", reveal: { route: "chat", drawer: null, panelTab: null } },
+      "settings.ssh": { contrib: "ssh", label: "SSH key settings", description: "", reveal: REVEAL },
+    });
+  });
+
+  it("drops a row with a bad id or no label, and a reveal step it does not know", async () => {
+    serve({
+      anchors: {
+        "Bad Id": { contrib: null, label: "x", reveal: {} },
+        "ssh.nolabel": { contrib: "ssh", reveal: {} },
+        "ssh.key": { contrib: "ssh", label: "Key", reveal: { route: "https://evil.example", drawer: "top", panelTab: "session" } },
+      },
+    });
+    await loadContribManifest();
+    expect(contribAnchors()).toEqual({
+      "ssh.key": { contrib: "ssh", label: "Key", description: "", reveal: { route: null, drawer: null, panelTab: "session" } },
+    });
   });
 });

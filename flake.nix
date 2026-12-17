@@ -55,6 +55,8 @@
       version = nixpkgs.lib.removeSuffix "\n" (builtins.readFile ./VERSION);
       # The agent-sandbox release scooter-local installs (test/support/cluster-up.sh pins the same).
       agentSandboxVersion = "v0.5.2";
+      # Userns needs >= 1.33; test/support/k3d-crun.sh pins the same.
+      k3sImage = "rancher/k3s:v1.35.4-k3s1";
 
       # `scooter.lib.mkLocal { system; module; }`: scooter-local built for one configuration
       # on top of the local preset (local/preset.nix). The module names the provider, so
@@ -67,13 +69,18 @@
       buildableImages = images: nixpkgs.lib.mapAttrs' (name: img: nixpkgs.lib.nameValuePair img.ref.image name)
         (nixpkgs.lib.filterAttrs (_: img: img.package != null) images);
 
+      # The Linux that Docker runs: a Mac's VM.
+      vmSystemOf = system: { aarch64-darwin = "aarch64-linux"; x86_64-darwin = "x86_64-linux"; }.${system} or system;
+      # crun's .drv, so a Mac builds it in Docker.
+      crunDrvFor = system: builtins.unsafeDiscardOutputDependency nixpkgs.legacyPackages.${vmSystemOf system}.crun.drvPath;
+
       mkLocal = { system, module, buildSystem ? "x86_64-linux", port ? 8080 }:
         let
           modules = [ ./local/preset.nix { scooter.agent.skills = scooterSkills; } module ];
           published = evalPlatformWith { inherit system buildSystem modules; };
           # images.<name>.local.build: built for the Docker VM's Linux; the rest keep ghcr's tags.
           built = nixpkgs.lib.attrNames (nixpkgs.lib.filterAttrs (_: img: img.local.build) published.config.scooter.images);
-          vmSystem = { aarch64-darwin = "aarch64-linux"; x86_64-darwin = "x86_64-linux"; }.${system} or system;
+          vmSystem = vmSystemOf system;
           vmImages = (evalPlatformWith { inherit system modules; buildSystem = vmSystem; }).config.scooter.images;
           vmPackage = name: if vmImages.${name}.package != null then vmImages.${name}.package
             else throw "scooter.images.${name}.local.build: the image has no package to build.";
@@ -90,7 +97,9 @@
         import ./local {
           pkgs = nixpkgs.legacyPackages.${system};
           lib = nixpkgs.lib;
-          inherit version agentSandboxVersion;
+          inherit version agentSandboxVersion k3sImage;
+          # Opted-out renders keep plain runc.
+          crunDrv = if render.config.scooter.sandboxRuntimeClass == "crun" then crunDrvFor system else "";
           flake = self;
           manifests = { ${provider} = render.config.kubernetes.resultYAML; };
           fixedProvider = provider;
@@ -218,7 +227,8 @@
           localManifests = lib.mapAttrs (_: r: r.config.kubernetes.resultYAML) localRenders;
           scooterLocal = import ./local {
             pkgs = hostPkgs;
-            inherit lib version agentSandboxVersion;
+            inherit lib version agentSandboxVersion k3sImage;
+            crunDrv = crunDrvFor system;
             flake = self;
             manifests = localManifests;
             buildable = lib.foldl' (acc: r: acc // buildableImages r.config.scooter.images) { } (lib.attrValues localRenders);
@@ -233,6 +243,8 @@
               byocController = p.scooter-byoc-controller;
               agentHost = p.scooter-agent-host;
               broker = p.scooter-broker;
+              # Default config plus runtime class, with the mkConversation fallback.
+              confinementPlatform = evalPlatform { module = { imports = [ ./modules/conversation.nix ]; scooter.sandboxRuntimeClass = "crun"; }; };
             }
             else { };
 
@@ -515,6 +527,7 @@
             contrib-imagegen = contribs.packages.imagegen.broker;
             contrib-jenkins = contribs.packages.jenkins.broker;
             contrib-kanban = contribs.packages.kanban.broker;
+            contrib-otterwiki = contribs.packages.otterwiki.broker;
             contrib-jira = contribs.packages.jira.broker;
             contrib-jira-webhooks = contribs.packages.jira.webhooks;
             contrib-k8s = contribs.packages.k8s.broker;
@@ -529,7 +542,11 @@
             contrib-files = contribs.packages.files.broker;
             contrib-handoff = contribs.packages.handoff.broker;
             contrib-personalization = contribs.packages.personalization.broker;
+            contrib-ask-user = contribs.packages.ask-user.broker;
+            contrib-selfconfig = contribs.packages.selfconfig.broker;
+            contrib-settings = contribs.packages.settings.broker;
             contrib-shares = contribs.packages.shares.broker;
+            contrib-tour = contribs.packages.tour.broker;
             contrib-apikeys = contribs.packages.apikeys.broker;
             contrib-apikeys-webhooks = contribs.packages.apikeys.webhooks;
             contrib-ssh = contribs.packages.ssh.broker;
@@ -792,6 +809,7 @@
             contrib-imagegen = contribs.packages.imagegen.broker;
             contrib-jenkins = contribs.packages.jenkins.broker;
             contrib-kanban = contribs.packages.kanban.broker;
+            contrib-otterwiki = contribs.packages.otterwiki.broker;
             contrib-jira = contribs.packages.jira.broker;
             contrib-jira-webhooks = contribs.packages.jira.webhooks;
             contrib-k8s = contribs.packages.k8s.broker;
@@ -804,7 +822,11 @@
             contrib-files = contribs.packages.files.broker;
             contrib-handoff = contribs.packages.handoff.broker;
             contrib-personalization = contribs.packages.personalization.broker;
+            contrib-ask-user = contribs.packages.ask-user.broker;
+            contrib-selfconfig = contribs.packages.selfconfig.broker;
+            contrib-settings = contribs.packages.settings.broker;
             contrib-shares = contribs.packages.shares.broker;
+            contrib-tour = contribs.packages.tour.broker;
             contrib-apikeys = contribs.packages.apikeys.broker;
             contrib-apikeys-webhooks = contribs.packages.apikeys.webhooks;
             contrib-ssh = contribs.packages.ssh.broker;

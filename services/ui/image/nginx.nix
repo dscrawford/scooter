@@ -120,6 +120,8 @@ let
         location /user-hooks    { proxy_pass ''${AGENT_HOST_PROXY}; proxy_set_header Host $host; proxy_set_header Connection ""; }
         # The deployment's sandbox size presets, for the size picker.
         location /sandbox-sizes { proxy_pass ''${AGENT_HOST_PROXY}; proxy_set_header Host $host; proxy_set_header Connection ""; }
+        # Pending approvals across conversations, for the Needs attention page.
+        location /approval-inbox { proxy_pass ''${AGENT_HOST_PROXY}; proxy_set_header Host $host; proxy_set_header Connection ""; }
         # The theme list and the caller's theme choice.
         location /themes        { proxy_pass ''${AGENT_HOST_PROXY}; proxy_set_header Host $host; proxy_set_header Connection ""; }
         location /user-theme    { proxy_pass ''${AGENT_HOST_PROXY}; proxy_set_header Host $host; proxy_set_header Connection ""; }
@@ -128,7 +130,7 @@ let
         location /contrib-api/  { proxy_pass ''${AGENT_HOST_PROXY}; proxy_set_header Host $host; proxy_set_header Connection ""; }
         # The Users page listing and the webhooks reverse lookup (/users/by-email).
         location /users         { proxy_pass ''${AGENT_HOST_PROXY}; proxy_set_header Host $host; proxy_set_header Connection ""; }
-        # The Admin Area's role members.
+        # The Roles tab's role members.
         location /roles         { proxy_pass ''${AGENT_HOST_PROXY}; proxy_set_header Host $host; proxy_set_header Connection ""; }
 
         # /remote-agent/connect is a persistent WebSocket the user's container

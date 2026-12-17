@@ -11,6 +11,7 @@
 let
   cfg = config.scooter;
   bcfg = cfg.broker;
+  cardRequires = import ../contrib/card-requires.nix { inherit lib; } config.contribs;
 in
 {
   options.scooter.broker = with lib; {
@@ -310,8 +311,11 @@ in
                     valueFrom.secretKeyRef = { name = cfg.convTokenSecret; key = "secret"; };
                   }
                 ] ++ lib.optional (cfg.auth.userAssertionSecret != null)
-                  # The router's key; set, every relayed approver must be proven.
+                  # Every relayed approver must be signed with this key.
                   { name = "USER_ASSERTION_SECRET"; valueFrom.secretKeyRef = { name = cfg.auth.userAssertionSecret; key = "secret"; }; }
+                ++ lib.optional (!cfg.auth.enforce)
+                  # No router proves users; trust the relayed approver.
+                  { name = "USER_ASSERTION_REQUIRED"; value = "false"; }
                 ++ [
                   # Whether the broker serves its own tool surface.
                   { name = "MCP_ENABLED"; value = lib.boolToString bcfg.mcp.enable; }
@@ -331,7 +335,10 @@ in
                   { name = "FGA_TYPES"; value = builtins.toJSON (lib.foldl lib.recursiveUpdate { }
                       (lib.mapAttrsToList (_: c: c.fga.types) (lib.filterAttrs (_: c: c.enable) config.contribs)
                        ++ [ config.scooter.permissions.fgaTypes ])); }
-                ]
+                ] ++ lib.optional (cardRequires != { }) {
+                  # Card kind -> conditions needed to raise it.
+                  name = "CARD_REQUIRES"; value = builtins.toJSON cardRequires;
+                }
                 # k8s silently keeps the last of a duplicated env name, so
                 # examples/check.nix asserts this container has none.
                 ++ cfg.contribDbEnv.broker ++ bcfg.extraEnv;

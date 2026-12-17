@@ -299,9 +299,17 @@ in
         tables.github_user_tokens = { };
       };
 
+      onboarding.steps.link-github = lib.mkIf (anyUserAuth config) {
+        title = "Link your GitHub account";
+        why = "So in your private conversations the agent opens pull requests and comments as you, not as a bot.";
+        order = 20;
+        settingsTab = "github";
+      };
+
       ui.settingsTabs = lib.mkIf (anyUserAuth config) [{
         label = "GitHub";
-        order = 55;
+        section = "integrations";
+        order = 10;
         entry = "ui/SettingsTab.tsx";
         api = true;
       }];

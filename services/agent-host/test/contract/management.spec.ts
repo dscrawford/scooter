@@ -14,6 +14,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { createManagementApi, SANDBOX_SOURCE, raiseApprovalInterrupt, fetchPendingApprovals, fetchPendingApprovalsByKeys, approvalAgentMessage, approvalWithdrawnNotice, canApproveFromBroker, parseByteRange, type CanApproveAnswer } from "../../src/api/management.js";
 import { UserSkillError, type UserSkillStore } from "../../src/session/userSkillStore.js";
 import { createMemoryUserHookSettingsStore, type UserHookSettingsStore } from "../../src/hooks/userHookSettingsStore.js";
+import { createMemoryUserHookStore, type UserHookStore } from "../../src/hooks/userHookStore.js";
 import type { HookDef } from "../../src/hooks/types.js";
 import { createMemoryUserThemeStore, type UserThemeStore } from "../../src/theme/userThemeStore.js";
 import { parseContribUserApi } from "../../src/api/contribApi.js";
@@ -585,7 +586,7 @@ describe("management API", () => {
   });
 
 
-  // --- Roles: the admin gate and the Admin Area's member API -----------------------
+  // --- Roles: the admin gate and the Roles tab's member API -----------------------
 
   it("GET /users is for admins only", async () => {
     const api = createManagementApi({
@@ -1428,6 +1429,15 @@ describe("management API", () => {
       const { status } = await call(api, "POST", `/conversations/${SHORT}/approvals/aws`, { message: "no id" });
       expect(status).toBe(400);
     });
+
+    it("asks for a summary only for a card raised without one", async () => {
+      const { sessions } = sessionsWithBridge();
+      const describeApproval = vi.fn(async () => undefined);
+      const api = createManagementApi({ sessions, store: fakeStore([]), server: stubServer, answerInterrupt: async () => ({ ok: true }), describeApproval });
+      await call(api, "POST", `/conversations/${SHORT}/approvals/permissions`, awsBody);
+      await call(api, "POST", `/conversations/${SHORT}/approvals/permissions`, { ...awsBody, request_id: "req-2", summary: "Mine." });
+      expect(describeApproval.mock.calls).toEqual([[UUID, "permissions", "req-1"]]);
+    });
   });
 
   describe("DELETE /conversations/:id/approvals/:contrib/:requestId (withdraw)", () => {
@@ -1546,7 +1556,7 @@ describe("management API", () => {
       message: string;
       metadata: { contrib: string; requestId: string };
       options: Array<{ optionId: string }>;
-      onAnswer: (o: string | null, a?: unknown) => void;
+      onAnswer: (o: string | null, a?: unknown, r?: Record<string, unknown>) => void;
     };
 
     it("tags the interrupt with the CONTRIB NAME and relays the answer", async () => {
@@ -1564,7 +1574,16 @@ describe("management API", () => {
       arg.onAnswer("approve", { id: "u@x" });
       await Promise.resolve();
       // The verb is the optionId, so the platform never decides what a choice means.
-      expect(resolveApproval).toHaveBeenCalledWith("conv-1", "aws", "req-9", "approve", { id: "u@x" });
+      expect(resolveApproval).toHaveBeenCalledWith("conv-1", "aws", "req-9", "approve", { id: "u@x" }, undefined);
+    });
+
+    it("relays the card's result with the answer", async () => {
+      const { raiseInterrupt, resolveApproval, bridge } = build();
+      raiseApprovalInterrupt(bridge, "conv-1", "echo", { request_id: "e-2", message: "fill in" }, resolveApproval);
+      const arg = raiseInterrupt.mock.calls[0][0] as Raised;
+      arg.onAnswer("done", { id: "u@x" }, { changed: ["key"] });
+      await Promise.resolve();
+      expect(resolveApproval).toHaveBeenCalledWith("conv-1", "echo", "e-2", "done", { id: "u@x" }, { changed: ["key"] });
     });
 
     it("works for ANY contrib, with its own verbs", async () => {
@@ -1580,7 +1599,7 @@ describe("management API", () => {
       expect(arg.options.map((o) => o.optionId)).toEqual(["yes"]);
       arg.onAnswer("yes", { id: "u@x" });
       await Promise.resolve();
-      expect(resolveApproval).toHaveBeenCalledWith("conv-1", "echo", "e-1", "yes", { id: "u@x" });
+      expect(resolveApproval).toHaveBeenCalledWith("conv-1", "echo", "e-1", "yes", { id: "u@x" }, undefined);
     });
 
     it("relays NOTHING when the user dismisses (null) — a dismiss is not a denial", async () => {
@@ -1600,7 +1619,7 @@ describe("management API", () => {
       const arg = raiseInterrupt.mock.calls[0][0] as Raised;
       arg.onAnswer("deny", undefined);
       await Promise.resolve();
-      expect(resolveApproval).toHaveBeenCalledWith("conv-1", "aws", "req-9", "deny", { id: "conv-1" });
+      expect(resolveApproval).toHaveBeenCalledWith("conv-1", "aws", "req-9", "deny", { id: "conv-1" }, undefined);
     });
 
     it("still shows something when the contrib sent no message", async () => {
@@ -2074,6 +2093,76 @@ describe("management API", () => {
       expect(nope.status).toBe(404);
       expect(rows.map((r) => r.id)).toEqual(["s2"]);
     });
+
+    describe("/internal/user-skills (broker, keyed by name)", () => {
+      const svc = (userSkills: UserSkillStore, isService = true) =>
+        createManagementApi({
+          sessions: fakeSessions(),
+          store: fakeStore([]),
+          server: stubServer,
+          answerInterrupt: async () => ({ ok: true }),
+          userSkills,
+          authEnforced: true,
+          serviceCaller: async () => isService,
+        });
+
+      it("refuses a caller that isn't a platform service", async () => {
+        const { store, calls } = fakeSkills([skill()]);
+        for (const [method, path] of [
+          ["GET", "/internal/user-skills?owner=alice"],
+          ["PUT", "/internal/user-skills/acme?owner=alice"],
+          ["DELETE", "/internal/user-skills/acme?owner=alice"],
+        ] as const) {
+          expect((await call(svc(store, false), method, path, { description: "d", body: "b" })).status).toBe(403);
+        }
+        expect(calls).toEqual([]);
+      });
+
+      it("400s without an owner", async () => {
+        const { store } = fakeSkills();
+        expect((await call(svc(store), "GET", "/internal/user-skills")).status).toBe(400);
+      });
+
+      it("GET lists the named owner's skills", async () => {
+        const { store } = fakeSkills([skill(), skill({ id: "s2", owner: "bob", name: "bobs" })]);
+        const res = await call(svc(store), "GET", "/internal/user-skills?owner=bob");
+        expect((res.json as { skills: Array<{ id: string }> }).skills.map((s) => s.id)).toEqual(["s2"]);
+      });
+
+      it("PUT creates a missing skill and replaces an existing one by name", async () => {
+        const { store, rows } = fakeSkills([skill()]);
+        const created = await call(svc(store), "PUT", "/internal/user-skills/deploys?owner=alice", {
+          description: "How to deploy.",
+          body: "Run just deploy.",
+        });
+        expect(created.status).toBe(201);
+        const replaced = await call(svc(store), "PUT", "/internal/user-skills/acme?owner=alice", {
+          description: "New.",
+          body: "New body.",
+        });
+        expect(replaced.status).toBe(200);
+        expect(rows.map((r) => [r.name, r.body])).toEqual([
+          ["acme", "New body."],
+          ["deploys", "Run just deploy."],
+        ]);
+      });
+
+      it("PUT 400s a store rejection", async () => {
+        const { store } = fakeSkills();
+        const res = await call(svc(store), "PUT", "/internal/user-skills/Bad%20Name?owner=alice", {
+          description: "d",
+          body: "b",
+        });
+        expect(res.status).toBe(400);
+      });
+
+      it("DELETE removes by name within the owner only", async () => {
+        const { store, rows } = fakeSkills([skill(), skill({ id: "s2", owner: "bob" })]);
+        expect((await call(svc(store), "DELETE", "/internal/user-skills/acme?owner=alice")).status).toBe(204);
+        expect((await call(svc(store), "DELETE", "/internal/user-skills/acme?owner=alice")).status).toBe(404);
+        expect(rows.map((r) => r.owner)).toEqual(["bob"]);
+      });
+    });
   });
 
 
@@ -2266,6 +2355,8 @@ describe("hook settings", () => {
     const res = await call(mk(createMemoryUserHookSettingsStore()), "GET", "/user-hooks", undefined, alice);
     expect(res.json).toEqual({
       configurable: true,
+      ownConfigurable: false,
+      mine: [],
       hooks: [
         { id: "finish-or-ask", event: "Stop", description: "finish-or-ask hook", userCanDisable: true, enabled: true },
         { id: "policy", event: "Stop", description: "policy hook", userCanDisable: false, enabled: true },
@@ -2295,6 +2386,79 @@ describe("hook settings", () => {
     const api = mk(undefined);
     expect(((await call(api, "GET", "/user-hooks", undefined, alice)).json as { configurable: boolean }).configurable).toBe(false);
     expect((await call(api, "PATCH", "/user-hooks/finish-or-ask", { enabled: false }, alice)).status).toBe(501);
+  });
+});
+
+// A user's own hooks: the settings page edits them, contrib/selfconfig writes them.
+describe("own hooks", () => {
+  const deployed: HookDef = {
+    id: "policy",
+    event: "Stop",
+    matcher: "",
+    command: "true",
+    timeoutSec: 30,
+    failClosed: true,
+    userCanDisable: false,
+    description: "policy hook",
+  };
+  const alice = { "x-auth-user": "alice" };
+  const svc = { authorization: "Bearer svc" };
+  const mk = (userHookStore: UserHookStore | undefined = createMemoryUserHookStore()) =>
+    createManagementApi({
+      sessions: fakeSessions(),
+      store: fakeStore([]),
+      server: stubServer,
+      answerInterrupt: async () => ({ ok: true }),
+      authEnforced: true,
+      serviceCaller: async (req) => req.headers.authorization === "Bearer svc",
+      hooks: [deployed],
+      userHookStore,
+    });
+  const lint = { owner: "alice", name: "lint", description: "Runs the linter after edits.", event: "PostToolUse", matcher: "Edit", command: "just lint" };
+
+  it("lets only a platform service write one, after a dry run that writes nothing", async () => {
+    const api = mk();
+    expect((await call(api, "POST", "/internal/user-hooks", lint, alice)).status).toBe(403);
+    const dry = await call(api, "POST", "/internal/user-hooks", { ...lint, dryRun: true }, svc);
+    expect(dry.json).toMatchObject({ hook: { name: "lint", event: "PostToolUse" }, previous: null, shadowed: false });
+    expect(((await call(api, "GET", "/internal/user-hooks?owner=alice", undefined, svc)).json as { mine: unknown[] }).mine).toEqual([]);
+    expect((await call(api, "POST", "/internal/user-hooks", lint, svc)).status).toBe(201);
+    expect((await call(api, "POST", "/internal/user-hooks", { ...lint, command: "just fmt" }, svc)).status).toBe(200);
+    const mine = (await call(api, "GET", "/user-hooks", undefined, alice)).json as { ownConfigurable: boolean; mine: Array<{ name: string; command: string }> };
+    expect(mine.ownConfigurable).toBe(true);
+    expect(mine.mine).toEqual([expect.objectContaining({ name: "lint", command: "just fmt", enabled: true, shadowed: false })]);
+    expect(((await call(api, "GET", "/user-hooks", undefined, { "x-auth-user": "bob" })).json as { mine: unknown[] }).mine).toEqual([]);
+  });
+
+  it("rejects a bad hook with the store's message, and needs an owner", async () => {
+    const api = mk();
+    const bad = await call(api, "POST", "/internal/user-hooks", { ...lint, event: "Whenever" }, svc);
+    expect(bad.status).toBe(400);
+    expect((bad.json as { error: string }).error).toMatch(/event/i);
+    expect((await call(api, "POST", "/internal/user-hooks", { ...lint, owner: " " }, svc)).status).toBe(400);
+    expect((await call(api, "GET", "/internal/user-hooks", undefined, svc)).status).toBe(400);
+  });
+
+  it("marks a hook a same-named deployment hook shadows", async () => {
+    const api = mk();
+    const dry = await call(api, "POST", "/internal/user-hooks", { ...lint, name: "policy", dryRun: true }, svc);
+    expect((dry.json as { shadowed: boolean }).shadowed).toBe(true);
+  });
+
+  it("lets the owner turn one off and delete it, and nobody else", async () => {
+    const api = mk();
+    await call(api, "POST", "/internal/user-hooks", lint, svc);
+    expect((await call(api, "PATCH", "/user-hooks/mine/lint", { enabled: false }, { "x-auth-user": "bob" })).status).toBe(404);
+    const off = await call(api, "PATCH", "/user-hooks/mine/lint", { enabled: false }, alice);
+    expect(off.json).toMatchObject({ name: "lint", enabled: false });
+    expect((await call(api, "DELETE", "/user-hooks/mine/lint", undefined, { "x-auth-user": "bob" })).status).toBe(404);
+    expect((await call(api, "DELETE", "/user-hooks/mine/lint", undefined, alice)).status).toBe(204);
+    expect((await call(api, "DELETE", "/internal/user-hooks/lint?owner=alice", undefined, svc)).status).toBe(404);
+  });
+
+  it("answers 501 without a database", async () => {
+    const api = mk(null as never);
+    expect((await call(api, "POST", "/internal/user-hooks", lint, svc)).status).toBe(501);
   });
 });
 
@@ -2435,5 +2599,82 @@ describe("canApproveFromBroker", () => {
   it("treats a contrib that omits pending as still pending, and drops an unknown reason", () => {
     expect(canApproveFromBroker({ can_approve: true, reason: "because" })).toEqual({ canApprove: true, pending: true });
     expect(canApproveFromBroker(null)).toEqual({ canApprove: false, pending: true });
+  });
+});
+
+describe("approvals inbox", () => {
+  const row = (over: Record<string, unknown> = {}) => ({
+    request_id: "r1", message: "Read prod logs?", kind: "permissions.ask", data: {}, conversation_id: "c1",
+    owner: "priya", created_at: 2000, expires_at: null, summary: "Debugging checkout 502s.", mine: false,
+    can_decide: true, ...over,
+  });
+  const setup = (rows: unknown[] | Error, opts: { anonymous?: boolean } = {}) => {
+    const answerInterrupt = vi.fn(async () => ({ ok: true }));
+    const fetched: string[] = [];
+    const api = createManagementApi({
+      sessions: fakeSessions(), store: fakeStore([]), server: stubServer, answerInterrupt,
+      resolveUser: () => ({ id: opts.anonymous ? "" : "boss", anonymous: !!opts.anonymous }),
+      approvalInbox: {
+        contribs: { permissions: { inboxPath: "/permissions/approvals/inbox" }, aws: { inboxPath: null } },
+        fetch: async (path, approver) => {
+          fetched.push(`${path} ${approver.id}`);
+          if (rows instanceof Error) throw rows;
+          return { requests: rows };
+        },
+        conversation: async (key) => (key === "c1" ? { id: "c1", title: "Checkout 502s", visibility: "private" } : undefined),
+        person: async (id) => (id === "priya" ? { name: "Priya Patel" } : undefined),
+        warn: () => {},
+      },
+    });
+    return { api, answerInterrupt, fetched };
+  };
+
+  it("lists each contrib's requests with their conversation", async () => {
+    const { api, fetched } = setup([row()]);
+    const { json } = await call(api, "GET", "/approval-inbox");
+    expect(fetched).toEqual(["/permissions/approvals/inbox boss"]);
+    expect(json).toEqual({
+      unavailable: [],
+      requests: [{
+        contrib: "permissions", requestId: "r1", message: "Read prod logs?", kind: "permissions.ask", data: {},
+        owner: "priya", ownerName: "Priya Patel", createdAt: 2000, expiresAt: null, summary: "Debugging checkout 502s.", mine: false,
+        canDecide: true, conversation: { id: "c1", title: "Checkout 502s", visibility: "private" },
+      }],
+    });
+  });
+
+  it("says which contribs it could not read", async () => {
+    const { api } = setup(new Error("down"));
+    const { json } = await call(api, "GET", "/approval-inbox");
+    expect(json).toEqual({ requests: [], unavailable: ["permissions"] });
+  });
+
+  it("answers a request the user may decide in its conversation", async () => {
+    const { api, answerInterrupt } = setup([row()]);
+    const { status } = await call(api, "POST", "/approval-inbox/permissions/r1", { optionId: "deny" });
+    expect(status).toBe(200);
+    expect(answerInterrupt).toHaveBeenCalledWith(
+      "c1", { interruptId: "r1", status: "resolved", payload: { optionId: "deny" } }, expect.objectContaining({ id: "boss" }),
+    );
+  });
+
+  it("refuses even a deny from someone who may not decide it", async () => {
+    const { api, answerInterrupt } = setup([row({ mine: true, can_decide: false })]);
+    const { status } = await call(api, "POST", "/approval-inbox/permissions/r1", { optionId: "deny" });
+    expect(status).toBe(403);
+    expect(answerInterrupt).not.toHaveBeenCalled();
+  });
+
+  it("404s a request no longer in the user's inbox", async () => {
+    const { api, answerInterrupt } = setup([]);
+    const { status } = await call(api, "POST", "/approval-inbox/permissions/r1", { optionId: "approve" });
+    expect(status).toBe(404);
+    expect(answerInterrupt).not.toHaveBeenCalled();
+  });
+
+  it("is closed to anonymous users", async () => {
+    const { api } = setup([row()], { anonymous: true });
+    expect((await call(api, "GET", "/approval-inbox")).status).toBe(403);
+    expect((await call(api, "POST", "/approval-inbox/permissions/r1", { optionId: "approve" })).status).toBe(403);
   });
 });

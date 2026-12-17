@@ -1,3 +1,4 @@
+// contribs: mcpservers
 /**
  * Tier 3 E2E for the mcpservers contrib's settings tab: it renders from the manifest,
  * shows its error card while the broker routes are unreachable, and adds, toggles and
@@ -8,7 +9,7 @@
 import { type Page, type Route } from "@playwright/test";
 import { test, expect } from "./fixtures.js";
 
-const TAB = { contrib: "mcpservers", label: "MCP servers", order: 43, entry: "mcpservers/ui/SettingsTab.tsx" };
+const TAB = { contrib: "mcpservers", label: "MCP servers", section: "sandbox", order: 43, entry: "mcpservers/ui/SettingsTab.tsx" };
 
 async function serveTab(page: Page) {
   await page.route("**/contrib/manifest.json", (route) =>

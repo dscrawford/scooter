@@ -25,6 +25,7 @@ import {
 import type { Recorder } from "./transcript/recorder.js";
 import { debug } from "./debug.js";
 import { createTitleExtractor } from "./agent/titleMarker.js";
+import { MessageTagRouter } from "./agent/messageTags.js";
 import { buildHistoryPreamble } from "./agent/transcript.js";
 import { modelAllowedFor, defaultFor, type ModelCatalog } from "./agent/models.js";
 import { fingerprintOffered, type OfferedMcpServer } from "./agent/mcpServerRegistry.js";
@@ -33,6 +34,7 @@ import { errorCode, errorText, formatError, logger } from "./log.js";
 import type { HookEvent, HookFolder, HookOutcome, HookRunner } from "./hooks/types.js";
 import { USER_RELAY_SOURCES } from "./acp/remoteAgentRegistry.js";
 import { inlineImage, replaceInlineImages, toImageRef, type StageAsset } from "./session/mediaRefs.js";
+import { SecretRedactor } from "./agent/sensitiveTools.js";
 
 const log = logger("bridge");
 
@@ -184,13 +186,32 @@ export const RESUME_AFTER_DISCONNECT =
   "that were in flight may or may not have finished. Check their effects before repeating " +
   "anything, then continue the task.";
 
+/** Resume prompt after a rejected session history was reset. */
+export const RESUME_AFTER_SESSION_RESET =
+  "Your previous turn failed because the model provider rejected your session's history, so " +
+  "your session was rebuilt from the conversation log. Tool calls from that turn may or may " +
+  "not have finished. Check their effects before repeating anything, then continue the task.";
+
+/** The provider rejected the history; resending it fails again. */
+export function rejectsSessionHistory(raw: string): boolean {
+  // TODO: detect rejected history provider-neutrally, not by Bedrock text.
+  // A too-long prompt reads "Failed to call Bedrock" instead.
+  return /Bedrock validation error/i.test(raw);
+}
+
+/** Bedrock's own reason, unescaped from goose's Rust debug output. */
+export function providerRejectionReason(raw: string): string | undefined {
+  const m = /ValidationException \{ message: Some\("((?:[^"\\]|\\.)*)"\)/.exec(raw);
+  return m?.[1].replace(/\\(.)/g, "$1");
+}
+
 /** How one run ended, as the pump needs it. */
 interface RunResult {
   runId: RunId;
   /** Failed before doing any work; safe to re-drive. */
   retryable: boolean;
-  /** Lost its agent container after starting work; owed one resume. */
-  disconnected: boolean;
+  /** Owed once after being cut off mid-work. */
+  resume?: string;
 }
 
 /** A provider's ACP session and what it has seen. */
@@ -352,10 +373,13 @@ export function userAssertionOf(req: { headers: Record<string, string | string[]
 }
 
 /** Split an approver into the JSON body the broker reads and the headers proving it. */
-export function approverForBroker(approver: ApproverIdentity): { body: string; headers: Record<string, string> } {
+export function approverForBroker(
+  approver: ApproverIdentity,
+  result?: Record<string, unknown>,
+): { body: string; headers: Record<string, string> } {
   const { assertion, ...who } = approver;
   return {
-    body: JSON.stringify({ approver: who }),
+    body: JSON.stringify({ approver: who, ...(result ? { result } : {}) }),
     headers: assertion ? { [USER_ASSERTION_HEADER]: assertion } : {},
   };
 }
@@ -417,12 +441,12 @@ export interface SessionBridge {
   ): boolean;
 
   /** Raise an AG-UI interrupt not tied to an agent run; `onAnswer` fires with the chosen
-   *  optionId (or null) and the answering user's identity. */
+   *  Gets the pick, the answerer, and the card's result. */
   raiseInterrupt(args: {
     id: string;
     message: string;
     options: Array<{ optionId: string; name: string; kind: string }>;
-    onAnswer: (optionId: string | null, approver?: ApproverIdentity) => void;
+    onAnswer: (optionId: string | null, approver?: ApproverIdentity, result?: Record<string, unknown>) => void;
     /** Extra metadata merged into the emitted interrupt alongside `options`. */
     metadata?: Record<string, unknown>;
   }): void;
@@ -436,8 +460,8 @@ export interface SessionBridge {
    *  own prompt. */
   onPersist(cb: (event: AguiEvent) => void): () => void;
   /** Subscribe to the agent-assigned title, extracted from a <title>…</title> marker in
-   *  the message stream. */
-  onTitle(cb: (title: string) => void): () => void;
+   *  the message stream; `rename` marks every marker after this bridge's first. */
+  onTitle(cb: (title: string, rename: boolean) => void): () => void;
 }
 
 export interface BridgeDeps {
@@ -539,6 +563,8 @@ export interface BridgeDeps {
   untitled?: () => boolean;
   /** The owner's folder for this conversation, for `when: filed` hooks. */
   folder?: () => Promise<HookFolder | null>;
+  /** Whether this is the owner's Getting started conversation, for `when: getting-started` hooks. */
+  gettingStarted?: () => Promise<boolean>;
 }
 
 // Event ids must stay unique across agent-host restarts, so each is a UUID with a
@@ -632,6 +658,8 @@ export function createSessionBridge(deps: BridgeDeps): SessionBridge {
   const RETRY_CAP_MS = deps.deathRetryCapMs ?? 30_000;
   // Resume prompts the bridge injected, so one never triggers another.
   const resumeInputs = new WeakSet<PromptInput>();
+  // Retried on a reset session already; stops an invalid prompt.
+  const resetInputs = new WeakSet<PromptInput>();
   // Set by stop(): abandon an in-progress backoff so a torn-down bridge doesn't keep retrying.
   let closed = false;
   // The provider registry: the explicit list, or a single always-eligible provider wrapping
@@ -684,13 +712,27 @@ export function createSessionBridge(deps: BridgeDeps): SessionBridge {
     readySessions.delete(currentProviderId);
   };
 
+  /** Close the session; the next run re-seeds from the log. */
+  const resetSession = async (providerId: string, why: string): Promise<void> => {
+    const cached = readySessions.get(providerId);
+    if (!cached) return;
+    log.warn("resetting the agent session; the next attempt re-seeds it from the log", {
+      conversation_id: conversationId,
+      provider: providerId,
+      reason: why,
+    });
+    readySessions.delete(providerId);
+    // Old goose must exit before a new one claims its row.
+    await cached.then((s) => s.client.close()).catch(() => {});
+  };
+
   // Permission/option requests awaiting a user answer, keyed by toolCallId: a goose
   // tool-permission blocks on `resolve`, while an external one (a broker AWS request)
   // fires `onExternal` with the chosen optionId.
   interface Pending {
     resolve: (optionId: string | null, result?: Record<string, unknown>) => void;
     validOptions: Set<string>;
-    onExternal?: (optionId: string | null, approver?: ApproverIdentity) => void;
+    onExternal?: (optionId: string | null, approver?: ApproverIdentity, result?: Record<string, unknown>) => void;
     /** Set when the asking session is gone, so the answer is not treated as the user's. */
     abandoned?: boolean;
   }
@@ -716,17 +758,19 @@ export function createSessionBridge(deps: BridgeDeps): SessionBridge {
   };
 
   const persistListeners = new Set<(event: AguiEvent) => void>();
-  const titleListeners = new Set<(title: string) => void>();
+  // Redact before stamping so UI, store and recorder agree.
+  const redactor = new SecretRedactor(deps.config.sensitiveTools ?? new Set());
+  const titleListeners = new Set<(title: string, rename: boolean) => void>();
 
-  // Extracts a <title>…</title> marker from the assistant's streamed text, reporting only
-  // the first title.
+  // Extracts <title>…</title> markers from the assistant's streamed text.
   const titleExtractor = createTitleExtractor();
   // Set by a <title> marker, whose async save may still be in flight at stop.
   let markedTitle = false;
   const emitTitle = (title: string) => {
     if (!title) return;
+    const rename = markedTitle;
     markedTitle = true;
-    for (const cb of titleListeners) cb(title);
+    for (const cb of titleListeners) cb(title, rename);
   };
 
   // Stamp `ts` once, before the event forks to the broadcast and persist paths, so both
@@ -756,7 +800,7 @@ export function createSessionBridge(deps: BridgeDeps): SessionBridge {
 
   const emit = (event: AguiEvent) => {
     // Broadcast subscribers (UI) and persist subscribers (store) both see live events.
-    const e = stamp(event);
+    const e = stamp(redactor.apply(event));
     recordAguiOut(e);
     for (const cb of listeners) cb(e);
     for (const cb of persistListeners) cb(e);
@@ -784,6 +828,8 @@ export function createSessionBridge(deps: BridgeDeps): SessionBridge {
     promptSent?: boolean;
     /** The thread this run belongs to, required on RUN_STARTED/FINISHED. */
     threadId: ThreadId;
+    /** Lifts <message> spans out of thinking, whichever provider streamed them. */
+    tags: MessageTagRouter;
     // The currently-open assistant text message, if any.
     openText?: string;
     // The currently-open reasoning message, if any.
@@ -821,14 +867,16 @@ export function createSessionBridge(deps: BridgeDeps): SessionBridge {
     // death, no activity, an ACP throw), never for a clean finish, a cancel or a
     // model-reported error.
     retryable?: boolean;
-    // Lost its agent container after it had started working.
-    disconnected?: boolean;
+    // Prompt the pump resumes with after a mid-work cut-off.
+    resume?: string;
     // The latest reply, for Stop's last_assistant_message.
     lastText: string;
     // Hook feedback delivered when the agent tries to stop.
     hookFeedback: string[];
     // The owner's folder, read once per run for hook input.
     folder?: Promise<HookFolder | null>;
+    // Whether this is the Getting started conversation, read once per run.
+    gettingStarted?: Promise<boolean>;
     // Awaited before the turn may end.
     pendingHooks: Promise<unknown>[];
     toolInfo: Map<string, { name: string; input: unknown }>;
@@ -875,6 +923,10 @@ export function createSessionBridge(deps: BridgeDeps): SessionBridge {
     if (abandoned) log.warn("unclosed <title> in agent text; shown as text", { run_id: st.runId });
     if (text.length > 0) emitAssistantText(st, text);
   };
+  // Release text the tag router holds, before a block ends from outside the stream.
+  const releaseTags = (st: RunState) => {
+    for (const u of st.tags.flush()) applyUpdate(st, u);
+  };
   const closeOpenText = (st: RunState) => {
     flushTitleText(st);
     if (st.openText) {
@@ -914,6 +966,10 @@ export function createSessionBridge(deps: BridgeDeps): SessionBridge {
   const handleUpdate = (st: RunState, u: SessionUpdate) => {
     if (st.ended) return; // never reopen a message after the run is finishing
     noteActivity(st);
+    for (const r of st.tags.push(u)) applyUpdate(st, r);
+  };
+
+  const applyUpdate = (st: RunState, u: SessionUpdate) => {
     switch (u.sessionUpdate) {
       case "agent_message_chunk": {
         // Reasoning and text are distinct streams; close reasoning first.
@@ -1072,6 +1128,16 @@ export function createSessionBridge(deps: BridgeDeps): SessionBridge {
       : Promise.resolve(null);
   const runFolder = (st: RunState | undefined): Promise<HookFolder | null> =>
     st ? (st.folder ??= readFolder()) : readFolder();
+  // A failed read counts as an ordinary conversation, so every hook still runs.
+  const readGettingStarted = (): Promise<boolean> =>
+    deps.gettingStarted
+      ? deps.gettingStarted().catch((err: unknown) => {
+          log.warn("hook getting-started read failed", { error: String((err as Error)?.message ?? err) });
+          return false;
+        })
+      : Promise.resolve(false);
+  const runGettingStarted = (st: RunState | undefined): Promise<boolean> =>
+    st ? (st.gettingStarted ??= readGettingStarted()) : readGettingStarted();
 
   // Run an event's hooks and show the user what they refused.
   const fireHooks = async (
@@ -1082,7 +1148,7 @@ export function createSessionBridge(deps: BridgeDeps): SessionBridge {
     scooterExtra: Record<string, unknown> = {},
     only?: ReadonlySet<string>,
   ): Promise<HookOutcome> => {
-    const folder = await runFolder(st);
+    const [folder, gettingStarted] = await Promise.all([runFolder(st), runGettingStarted(st)]);
     const out = await deps.hooks!.run(
       event,
       {
@@ -1098,6 +1164,7 @@ export function createSessionBridge(deps: BridgeDeps): SessionBridge {
           run_id: st?.runId ?? null,
           source: st?.source ?? null,
           folder,
+          getting_started: gettingStarted,
           ...scooterExtra,
         },
       },
@@ -1150,6 +1217,7 @@ export function createSessionBridge(deps: BridgeDeps): SessionBridge {
     const st: RunState = {
       runId,
       threadId: input.threadId,
+      tags: new MessageTagRouter(),
       toolMessage: new Map(),
       argsEmitted: new Set(),
       inFlightTools: 0,
@@ -1183,6 +1251,7 @@ export function createSessionBridge(deps: BridgeDeps): SessionBridge {
         if (st.sawActivity || st.ended) return;
         st.ended = true;
         st.terminated = true; // the watchdog owns this run's terminal event now
+        releaseTags(st);
         closeOpenText(st);
         closeOpenReasoning(st);
         outcome = "error";
@@ -1257,6 +1326,7 @@ export function createSessionBridge(deps: BridgeDeps): SessionBridge {
           // The agent died without a terminal event.
           st.ended = true;
           st.terminated = true; // this watchdog owns the terminal event now
+          releaseTags(st);
           closeOpenText(st);
           closeOpenReasoning(st);
           outcome = "error";
@@ -1338,7 +1408,7 @@ export function createSessionBridge(deps: BridgeDeps): SessionBridge {
     // Ended during setup: skip the rest, nothing was sent.
     const endedBeforeSend = () => {
       log.warn("run ended before its prompt was sent; not sending it", { run_id: st.runId });
-      return { runId, retryable: st.retryable === true, disconnected: st.disconnected === true };
+      return { runId, retryable: st.retryable === true, resume: st.resume };
     };
 
     // A Stop during setup has no agent turn to cancel, so end the run here.
@@ -1353,6 +1423,7 @@ export function createSessionBridge(deps: BridgeDeps): SessionBridge {
     };
 
     try {
+      const fresh = !started;
       if (!started) {
         const starting = self.start();
         // Raced so a Stop or the setup watchdog frees the pump.
@@ -1364,7 +1435,7 @@ export function createSessionBridge(deps: BridgeDeps): SessionBridge {
       }
       // Resolve the provider for this run's context and point acpClient/acpSessionId at its
       // ready client.
-      const resolving = resolveForRun(runContextFor(input), () => st.terminated === true);
+      const resolving = resolveForRun(runContextFor(input), () => st.terminated === true, fresh);
       // A late failure explains the hang to the next attempt.
       resolving.catch((err) => {
         if (st.terminated && !(err instanceof SetupAbandonedError)) noteRunDiagnostic(errorText(err));
@@ -1469,7 +1540,7 @@ export function createSessionBridge(deps: BridgeDeps): SessionBridge {
           st.ended = true;
           st.terminated = true;
           emit({ type: "RUN_FINISHED", threadId: input.threadId, runId });
-          return { runId, retryable: false, disconnected: false };
+          return { runId, retryable: false };
         }
         hookContext.push(...submit.context);
       }
@@ -1526,7 +1597,7 @@ export function createSessionBridge(deps: BridgeDeps): SessionBridge {
           void client.cancel(sessionId).catch(() => {});
           // A watchdog already emitted this run's terminal event and set `retryable`, so return
           // and let the pump re-drive the batch.
-          return { runId, retryable: st.retryable === true, disconnected: st.disconnected === true };
+          return { runId, retryable: st.retryable === true, resume: st.resume };
         }
         stopReason = raced.stopReason;
         debug("[bridge] prompt: stopReason=%s", stopReason);
@@ -1537,14 +1608,17 @@ export function createSessionBridge(deps: BridgeDeps): SessionBridge {
         await Promise.allSettled(st.pendingHooks.splice(0));
         if (st.cancelled || st.terminated || stopReason === "cancelled" || stopReason === "error") break;
         // Stop hooks read lastText; release holdback first.
+        releaseTags(st);
         flushTitleText(st);
         const next = await stopContinuation(st, stopBlocks);
         if (next === undefined || st.cancelled || st.terminated) break;
+        releaseTags(st);
         closeOpenText(st);
         closeOpenReasoning(st);
         turnBlocks = [{ type: "text", text: next }];
       }
       st.ended = true; // stop routing further late updates into this run
+      releaseTags(st);
       closeOpenText(st);
       closeOpenReasoning(st);
       // A watchdog may already have terminated this run; never emit a second terminal event.
@@ -1562,6 +1636,7 @@ export function createSessionBridge(deps: BridgeDeps): SessionBridge {
       }
     } catch (err) {
       st.ended = true;
+      releaseTags(st);
       closeOpenText(st);
       closeOpenReasoning(st);
       // Record it even when the watchdog already terminated the run, since this rejection is
@@ -1580,24 +1655,33 @@ export function createSessionBridge(deps: BridgeDeps): SessionBridge {
           // Replaying a turn that already ran tools re-sends the user's message on top of work it
           // may have finished (a commit, a PR edit), so only a turn that never started is retried.
           const noSandbox = err instanceof SandboxUnavailableError;
-          const replaySafe = !st.sawActivity && !noSandbox;
           const lostContainer = /unknown session|not connected|disconnected/i.test(raw);
+          const badHistory = rejectsSessionHistory(raw);
+          // Retry rejected history once, on a session rebuilt from log.
+          const replaySafe = !st.sawActivity && !noSandbox && !(badHistory && resetInputs.has(input));
+          if (badHistory) resetInputs.add(input);
           // One resume per turn; a waiting message continues instead.
-          const willResume = lostContainer && !replaySafe && !noSandbox && !resumeInputs.has(input) && queue.length === 0;
-          log.warn("acp prompt rejected", { run_id: runId, error: { message: raw, code: errorCode(err) }, saw_activity: st.sawActivity === true, retry: replaySafe });
+          const willResume =
+            (lostContainer || badHistory) && st.sawActivity === true && !noSandbox && !resumeInputs.has(input) && queue.length === 0;
+          log.warn("acp prompt rejected", { run_id: runId, error: { message: raw, code: errorCode(err) }, saw_activity: st.sawActivity === true, retry: replaySafe, reset_session: badHistory });
+          const reason = badHistory ? providerRejectionReason(raw) : undefined;
+          const shown = reason ? `The model provider rejected the request: ${reason.replace(/[.\s]*$/, "")}.` : clarifyRunError(raw);
+          const reset = badHistory ? " The agent's session was rebuilt from the conversation log, dropping the history the provider rejected." : "";
           emit({
             type: "RUN_ERROR",
             message: noSandbox
               ? `${raw} Nothing was sent to the agent; send the message again to retry.`
               : replaySafe
-                ? clarifyRunError(raw)
+                ? `${shown}${reset}`
                 : willResume
-                  ? `${clarifyRunError(raw)} The turn was interrupted after it had started working; the agent will be asked to check its work and continue once it reconnects.`
-                  : `${clarifyRunError(raw)} The turn was interrupted after it had started working, so it was not retried automatically; send a message to continue.`,
+                  ? `${shown}${reset} The turn was interrupted after it had started working; the agent will be asked to check its work and continue${badHistory ? "" : " once it reconnects"}.`
+                  : `${shown}${reset} The turn was ${st.sawActivity ? "interrupted after it had started working" : "already retried once"}, so it was not retried automatically; send a message to continue.`,
             ...(noSandbox ? { code: "sandbox_unavailable" } : {}),
           });
-          st.disconnected = willResume;
+          st.resume = willResume ? (badHistory ? RESUME_AFTER_SESSION_RESET : RESUME_AFTER_DISCONNECT) : undefined;
           st.retryable = replaySafe; // the ACP call threw (init/session/stream) before any work — transient; pump retries
+          // Every request resends the rejected history, so rebuild the session.
+          if (badHistory && currentProviderId) await resetSession(currentProviderId, "the provider rejected the session's history");
           // A dead remote session fails identically on every retry, so drop the cached session
           // and let the next attempt re-initialize (and re-seed history).
           if (lostContainer && currentProviderId) {
@@ -1628,7 +1712,7 @@ export function createSessionBridge(deps: BridgeDeps): SessionBridge {
         /* ignore */
       }
     }
-    return { runId, retryable: st.retryable === true, disconnected: st.disconnected === true };
+    return { runId, retryable: st.retryable === true, resume: st.resume };
   };
 
   // Force-interrupt: cancel the running turn once the highest-priority queued item has
@@ -1750,10 +1834,10 @@ export function createSessionBridge(deps: BridgeDeps): SessionBridge {
           const inputs = batch.map((b) => b.input);
           let res = await runWithRetry(batch[0].input, inputs);
           // Only an idle queue resumes; a waiting message continues instead.
-          if (res.disconnected && !closed && queue.length === 0) {
-            const resume: PromptInput = { threadId: batch[0].input.threadId, text: RESUME_AFTER_DISCONNECT, source: "agent-host" };
+          if (res.resume && !closed && queue.length === 0) {
+            const resume: PromptInput = { threadId: batch[0].input.threadId, text: res.resume, source: "agent-host" };
             resumeInputs.add(resume);
-            log.warn("auto-resuming a turn cut off by a lost agent container", { run_id: res.runId });
+            log.warn("auto-resuming a turn that was cut off mid-work", { run_id: res.runId });
             res = await runWithRetry(resume, [resume]);
           }
           for (const b of batch) b.resolve(res.runId); // all coalesced items share the (last) run
@@ -1895,8 +1979,14 @@ export function createSessionBridge(deps: BridgeDeps): SessionBridge {
           // Often a run's FIRST traffic (goose gates a first-turn tool), so it must disarm
           // the DOA watchdog or a slow human answer kills the run.
           noteActivity(run);
+          releaseTags(run);
           closeOpenText(run);
           closeOpenReasoning(run);
+        }
+        // Only the broker may raise kinds with `requires`.
+        if (req.request && deps.config.gatedCardKinds?.has(req.request.kind)) {
+          log.warn("refusing a gated card kind the agent raised directly", { kind: req.request.kind });
+          return { cancelled: true as const };
         }
         const request = boundedRequest(req.request);
         const { optionId, result } = await new Promise<{ optionId: string | null; result?: Record<string, unknown> }>((resolve) => {
@@ -2045,7 +2135,7 @@ export function createSessionBridge(deps: BridgeDeps): SessionBridge {
 
   // Resolve the provider for a run and point acpClient/acpSessionId at its ready client,
   // throwing if none is eligible.
-  const resolveForRun = async (ctx: RunContext, abandoned?: () => boolean): Promise<void> => {
+  const resolveForRun = async (ctx: RunContext, abandoned?: () => boolean, fresh = false): Promise<void> => {
     const provider = await pickAcpProvider(acpProviders, ctx);
     if (!provider) {
       throw new Error(
@@ -2053,8 +2143,11 @@ export function createSessionBridge(deps: BridgeDeps): SessionBridge {
       );
     }
     await dropSessionIfDead(provider.id);
-    await dropSessionIfMcpChanged(provider, abandoned);
-    await dropSessionIfSkillsChanged(provider.id, abandoned);
+    // A session start() just built is current; changes land next turn.
+    if (!fresh) {
+      await dropSessionIfMcpChanged(provider, abandoned);
+      await dropSessionIfSkillsChanged(provider.id, abandoned);
+    }
     // An ended run must not touch the retry's session.
     if (abandoned?.()) throw new SetupAbandonedError("run ended during setup");
     const ready = await readyProvider(provider);
@@ -2235,7 +2328,7 @@ export function createSessionBridge(deps: BridgeDeps): SessionBridge {
         // record the resolution for replay.
         pendingPermissions.delete(toolCallId);
         persist({ type: "PERMISSION_RESOLVED", toolCallId, optionId: chosen });
-        pending.onExternal(chosen, approver);
+        pending.onExternal(chosen, approver, chosen ? result : undefined);
       } else {
         pending.resolve(chosen, chosen ? result : undefined); // unblocks the agent's permission request
       }

@@ -44,9 +44,9 @@ export function identityCore(id: AgentIdentity = DEFAULT_IDENTITY): string {
     `(3–6 word) title for the task wrapped in a <title> tag, e.g.`,
     `"<title>Fix the login redirect</title>". Put it before anything else and do`,
     `it only once, on the first reply. The tag is hidden from the user.`,
-    // The marker is accepted once, so a deliberate later rename needs the tool.
-    `Later in a conversation the marker is ignored: to rename a conversation whose`,
-    `subject has really changed, call the \`set_conversation_title\` tool.`,
+    // The tool reports whether the rename happened; a later marker cannot.
+    `Later in a conversation, to rename a conversation whose subject has really`,
+    `changed, call the \`set_conversation_title\` tool rather than writing a new tag.`,
     id.persona ?? "",
   ]
     .filter(Boolean)
@@ -75,6 +75,10 @@ export function sdkAddendum(): string {
     `Your available skills are listed as system reminders. When a task falls in a`,
     `skill's area, read that skill BEFORE acting — it is authoritative for this`,
     `environment and overrides your general assumptions.`,
+    // The UI folds thinking into reasoning; claude-sdk-provider's messageTags.ts unfolds <message>.
+    `The user sees only your text replies, never your thinking. Wrap everything meant`,
+    `for the user, including a remark between tool calls, in <message></message>, and`,
+    `put it in a text reply.`,
   ].join("\n");
 }
 

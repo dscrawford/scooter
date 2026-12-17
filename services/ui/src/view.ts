@@ -5,6 +5,8 @@
  *   /                     -> chat
  *   /settings             -> settings, first tab
  *   /settings/<tab>       -> settings, that tab (built-in or contrib; see resolveTab)
+ *   /approvals            -> Needs attention too, so old links still land
+ *   /attention            -> the Needs attention page
  *   /<view>[/<path>]      -> a contrib view from the manifest (`ui.views`), reading `path`
  *
  * Navigation uses history.pushState and listens to popstate so Back/Forward work, and
@@ -16,7 +18,7 @@ import { useSyncExternalStore } from "react";
 
 import { contribViews } from "./contribManifest.js";
 
-export type View = "chat" | "settings" | "contrib";
+export type View = "chat" | "settings" | "attention" | "contrib";
 
 /** Where the app is; `viewId` and `viewPath` are set only on a contrib view. */
 export interface Route {
@@ -26,16 +28,30 @@ export interface Route {
   viewPath?: string;
 }
 
+/** Sidebar sections in display order; mirrored in contrib/submodule.nix. */
+export const SETTINGS_SECTIONS = [
+  { id: "appearance", label: "Appearance" },
+  { id: "sandbox", label: "Sandbox Customization" },
+  { id: "identity", label: "Identity" },
+  { id: "integrations", label: "Integrations" },
+  { id: "admin", label: "Admin" },
+] as const;
+
+export type SettingsSection = (typeof SETTINGS_SECTIONS)[number]["id"];
+
+export const isSettingsSection = (v: string): v is SettingsSection => SETTINGS_SECTIONS.some((s) => s.id === v);
+
 /** The built-in settings tabs; `id` is the URL segment and `order` places them among
  *  contrib tabs (contrib/README.md tells contribs to pick around these). */
 export const SETTINGS_TABS = [
-  { id: "tasks", label: "Scheduled Tasks", order: 10 },
-  { id: "skills", label: "Skills", order: 20 },
-  { id: "hooks", label: "Hooks", order: 25 },
-  { id: "claude", label: "Bring Your Own Claude", order: 30 },
-  { id: "appearance", label: "Appearance", order: 35 },
-  { id: "admin", label: "Admin Area", order: 50 },
-] as const;
+  { id: "appearance", label: "Theme", section: "appearance", order: 10 },
+  { id: "skills", label: "Skills", section: "sandbox", order: 10 },
+  { id: "hooks", label: "Hooks", section: "sandbox", order: 30 },
+  { id: "tasks", label: "Scheduled Tasks", section: "sandbox", order: 50 },
+  { id: "claude", label: "Bring Your Own Claude", section: "integrations", order: 30 },
+  { id: "users", label: "Users", section: "admin", order: 10 },
+  { id: "roles", label: "Roles", section: "admin", order: 20 },
+] as const satisfies readonly { id: string; label: string; section: SettingsSection; order: number }[];
 
 export type BuiltinTab = (typeof SETTINGS_TABS)[number]["id"];
 
@@ -43,10 +59,13 @@ export type BuiltinTab = (typeof SETTINGS_TABS)[number]["id"];
  *  because contrib tabs are only known once the manifest has loaded. */
 export type SettingsTab = string;
 
-export const DEFAULT_TAB: BuiltinTab = "tasks";
+export const DEFAULT_TAB: BuiltinTab = "appearance";
 
 /** Every tab id, built-in or contrib, is a URL slug (contrib/settings-tabs.nix). */
 const TAB_SLUG = /^[a-z][a-z0-9-]*$/;
+
+/** Old tab ids mapped to their replacement tab. */
+const TAB_ALIASES: Readonly<Record<string, BuiltinTab>> = { admin: "roles" };
 
 export const isBuiltinTab = (v: string): v is BuiltinTab => SETTINGS_TABS.some((t) => t.id === v);
 
@@ -56,58 +75,107 @@ export const isBuiltinTab = (v: string): v is BuiltinTab => SETTINGS_TABS.some((
  *  `views` is that contrib view, and the rest of the path is its own. */
 export function parsePath(pathname: string, views: readonly string[] = Object.keys(contribViews())): Route {
   const parts = pathname.split("/").filter(Boolean);
+  if (parts[0] === "attention" || parts[0] === "approvals") return { view: "attention", tab: DEFAULT_TAB };
   if (parts[0] && views.includes(parts[0])) {
     return { view: "contrib", tab: DEFAULT_TAB, viewId: parts[0], viewPath: parts.slice(1).join("/") };
   }
   if (parts[0] !== "settings") return { view: "chat", tab: DEFAULT_TAB };
   const seg = parts[1] ?? "";
-  return { view: "settings", tab: TAB_SLUG.test(seg) ? seg : DEFAULT_TAB };
+  return { view: "settings", tab: TAB_ALIASES[seg] ?? (TAB_SLUG.test(seg) ? seg : DEFAULT_TAB) };
 }
 
 /** One row of the settings sidebar. `contrib` is set for a contrib tab. */
 export interface TabRow {
   id: SettingsTab;
   label: string;
+  section: SettingsSection;
   order: number;
   contrib?: string;
 }
 
-/** The `scooter.roles` role that sees the Admin Area. */
+/** The `scooter.roles` role that sees the Users and Roles tabs. */
 export const ADMIN_ROLE = "admin";
 
 /** Built-in tabs only admins see. */
-const ADMIN_TABS: ReadonlySet<string> = new Set(["admin"]);
+const ADMIN_TABS: ReadonlySet<string> = new Set(["users", "roles"]);
 
-/** The sidebar: built-ins plus the manifest's contrib tabs, by `order` then id. A contrib
- *  tab can never shadow a built-in (the eval refuses the collision; this is the backstop).
- *  Admin-only tabs appear only when `isAdmin`; the agent-host refuses their APIs anyway. */
+const sectionRank = (s: SettingsSection) => SETTINGS_SECTIONS.findIndex((x) => x.id === s);
+
+/** The sidebar: built-ins plus the manifest's contrib tabs, by section, `order`, then id.
+ *  A contrib tab can never shadow a built-in or sit in Admin or an unknown section (the
+ *  eval refuses each; this is the backstop). Admin-only tabs appear only when `isAdmin`;
+ *  the agent-host refuses their APIs anyway. */
 export function settingsTabList(
-  contribTabs: Record<string, { contrib: string; label: string; order: number }>,
+  contribTabs: Record<string, { contrib: string; label: string; section?: string; order: number }>,
   isAdmin = false,
 ): TabRow[] {
   const rows: TabRow[] = SETTINGS_TABS.filter((t) => isAdmin || !ADMIN_TABS.has(t.id)).map((t) => ({
     id: t.id,
     label: t.label,
+    section: t.section,
     order: t.order,
   }));
   for (const [id, t] of Object.entries(contribTabs)) {
-    if (!isBuiltinTab(id)) rows.push({ id, label: t.label, order: t.order, contrib: t.contrib });
+    if (isBuiltinTab(id) || t.section === undefined || !isSettingsSection(t.section) || t.section === "admin") continue;
+    rows.push({ id, label: t.label, section: t.section, order: t.order, contrib: t.contrib });
   }
-  return rows.sort((a, b) => a.order - b.order || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return rows.sort(
+    (a, b) =>
+      sectionRank(a.section) - sectionRank(b.section) || a.order - b.order || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+  );
 }
 
-/** The tab to show for a parsed id: itself if it is in the list, else the default (a stale
- *  bookmark, a renamed tab, or a contrib this deployment does not ship). */
-export function resolveTab(tab: SettingsTab, list: readonly TabRow[]): SettingsTab {
-  return list.some((t) => t.id === tab) ? tab : DEFAULT_TAB;
+/** The sidebar's rows grouped under their sections, skipping empty sections. */
+export function settingsSections(rows: readonly TabRow[]): { id: SettingsSection; label: string; tabs: TabRow[] }[] {
+  return SETTINGS_SECTIONS.map((s) => ({ id: s.id, label: s.label, tabs: rows.filter((r) => r.section === s.id) })).filter(
+    (s) => s.tabs.length > 0,
+  );
+}
+
+/** The tab to show for a parsed id: itself if it is in the list, its parent if it is drawn
+ *  inside one, else the default (a stale bookmark, a renamed tab, or a contrib this
+ *  deployment does not ship). */
+export function resolveTab(
+  tab: SettingsTab,
+  list: readonly TabRow[],
+  contribTabs: Record<string, { parent?: string }> = {},
+): SettingsTab {
+  const target = isBuiltinTab(tab) ? tab : (contribTabs[tab]?.parent ?? tab);
+  return list.some((t) => t.id === target) ? target : DEFAULT_TAB;
+}
+
+/** The contrib tabs drawn inside built-in tab `parent`, by `order`, then id. Never inside
+ *  Admin, whose APIs only admins may call. */
+export function nestedTabIds(
+  contribTabs: Record<string, { parent?: string; order: number }>,
+  parent: SettingsTab,
+): string[] {
+  if (!isBuiltinTab(parent) || ADMIN_TABS.has(parent)) return [];
+  return Object.entries(contribTabs)
+    .filter(([id, t]) => t.parent === parent && !isBuiltinTab(id))
+    .sort(([a, x], [b, y]) => x.order - y.order || (a < b ? -1 : a > b ? 1 : 0))
+    .map(([id]) => id);
 }
 
 /** The URL for a route — the single place paths are constructed. */
 export function pathFor(view: View, tab: SettingsTab = DEFAULT_TAB, viewId?: string, viewPath = ""): string {
   if (view === "contrib" && viewId) return viewPath ? `/${viewId}/${viewPath}` : `/${viewId}`;
+  if (view === "attention") return "/attention";
   return view === "settings" ? `/settings/${tab}` : "/";
 }
 
+/** Rewrite a retired tab's URL to its replacement, adding no history entry. */
+function replaceAliasUrl() {
+  const loc = globalThis.location;
+  const [first, seg = ""] = (loc?.pathname ?? "").split("/").filter(Boolean);
+  const tab = first === "settings" ? TAB_ALIASES[seg] : undefined;
+  if (!tab) return;
+  const url = new URL(loc.href);
+  url.pathname = pathFor("settings", tab);
+  globalThis.history.replaceState(null, "", url);
+}
+
+replaceAliasUrl();
 let state: Route = parsePath(globalThis.location?.pathname ?? "/");
 let snapshot = state; // stable reference for useSyncExternalStore
 const listeners = new Set<() => void>();
@@ -155,6 +223,7 @@ export const viewStore = {
   /** Re-derive from the current URL — for popstate (Back/Forward), and once the manifest
    *  has named the contrib views. */
   syncFromUrl() {
+    replaceAliasUrl();
     const next = parsePath(globalThis.location?.pathname ?? "/");
     if (same(next, state)) return;
     state = next;

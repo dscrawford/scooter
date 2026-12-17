@@ -12,7 +12,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { X } from "lucide-react";
 
 import { mobileNav, useDrawer } from "./mobileNav.js";
-import { InterruptList } from "./InterruptPanel.js";
+import { panelTab, usePanelTab, type PanelTab } from "./panelTab.js";
+import { InterruptList, useApprovalInterrupts } from "./InterruptPanel.js";
 import { GrantsPanel } from "./GrantsPanel.js";
 import { SandboxPanel, useSandboxStatus } from "./SandboxPanel.js";
 import { ChatsPanel } from "./ChatsPanel.js";
@@ -21,11 +22,8 @@ import { PanelSection } from "./PanelSection.js";
 import { contribPanels } from "./contribManifest.js";
 import { ContribPanelBody } from "./contribPanels.js";
 import { useCurrentUser, useSessions } from "./sessions.js";
-import { useConversationInterrupts } from "./RuntimeProvider.js";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-
-type Tab = "session" | "approvals";
 
 function TabButton({
   active,
@@ -33,6 +31,7 @@ function TabButton({
   label,
   count,
   alert,
+  anchor,
 }: {
   active: boolean;
   onClick: () => void;
@@ -40,6 +39,8 @@ function TabButton({
   count: number;
   /** Render the count badge as a red alert rather than a neutral grey count. */
   alert?: boolean;
+  /** Its UI anchor id. */
+  anchor: string;
 }) {
   return (
     <Button
@@ -48,6 +49,7 @@ function TabButton({
       role="tab"
       aria-selected={active}
       data-testid={`right-panel-tab-${label.toLowerCase()}`}
+      data-tour={anchor}
       onClick={onClick}
       className={cn(
         "flex-1 rounded-none border-b-2",
@@ -108,6 +110,7 @@ export function SessionPanel() {
         <PanelSection
           key={p.contrib}
           id={`contrib-${p.contrib}`}
+          anchor={`panel.${p.contrib}`}
           label={p.label}
           count={panelCounts[p.contrib] ?? 0}
         >
@@ -122,7 +125,7 @@ export function SessionPanel() {
 
 /** The Approvals tab's body: pending approvals, then the grants left standing. */
 export function ApprovalsPanel() {
-  const { interrupts, conversationId, baseUrl } = useConversationInterrupts();
+  const { interrupts, conversationId, baseUrl } = useApprovalInterrupts();
   const nInterrupts = interrupts.length;
   return (
     <>
@@ -140,12 +143,12 @@ export function ApprovalsPanel() {
 }
 
 export function RightPanel() {
-  const { interrupts } = useConversationInterrupts();
+  const { interrupts } = useApprovalInterrupts();
   const { currentId } = useSessions();
   const nInterrupts = interrupts.length;
 
-  // Session is the leftmost, always-present tab, so it is the default.
-  const [active, setActive] = useState<Tab>("session");
+  const active = usePanelTab();
+  const setActive = (t: PanelTab) => panelTab.set(t);
 
   // On mobile the panel is an overlay right-drawer toggled from the header; desktop
   // (≥1200px) pins it in-flow regardless.
@@ -191,12 +194,14 @@ export function RightPanel() {
           onClick={() => setActive("session")}
           label="Session"
           count={0}
+          anchor="panel.session"
         />
         <TabButton
           active={active === "approvals"}
           onClick={() => setActive("approvals")}
           label="Approvals"
           count={nInterrupts}
+          anchor="panel.approvals"
           alert // a pending approval is a gate, so its badge is red
         />
       </div>

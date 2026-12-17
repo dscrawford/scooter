@@ -1,6 +1,6 @@
 /**
  * The deployment's contrib UI metadata (brand rows, tool cards, filter chips,
- * settings tabs, Approvals-tab cards, right-panel tabs, fenced-block renderers,
+ * settings tabs, Approvals-tab cards, UI anchors, right-panel tabs, fenced-block renderers,
  * markdown syntax, views),
  * fetched at runtime from `/contrib/manifest.json`, which the UI's nginx serves from
  * the contrib set that deployment enabled. Loading never throws: a 404, a network
@@ -10,6 +10,8 @@
  */
 
 import type {
+  AnchorReveal,
+  ContribAnchor,
   ContribApproval,
   ContribIcon,
   ContribInterruptRenderer,
@@ -19,6 +21,7 @@ import type {
   ContribLinkView,
   ContribView,
   ContribPanel,
+  ContribSidebarItem,
   ContribSettingsTab,
   ContribSource,
   ContribToolCard,
@@ -39,7 +42,10 @@ const EMPTY: ContribManifest = {
   approvals: {},
   settingsTabs: {},
   interruptRenderers: {},
+  anchors: {},
   panels: {},
+  sidebar: {},
+  threadHeaders: {},
   markdownFences: {},
   markdownSyntax: {},
   linkViews: {},
@@ -86,9 +92,12 @@ const TAB_ID = /^[a-z][a-z0-9-]*$/;
 function asSettingsTab(id: string, v: unknown): ContribSettingsTab | undefined {
   const r = asRecord(v);
   if (!TAB_ID.test(id) || !isStr(r.contrib) || !isStr(r.label) || !isStr(r.entry)) return undefined;
+  // Exactly one place: a sidebar section, or inside a built-in tab.
+  if (isStr(r.section) === isStr(r.parent)) return undefined;
   if (typeof r.order !== "number" || !Number.isFinite(r.order)) return undefined;
   if (!r.entry.startsWith(`${r.contrib}/ui/`)) return undefined;
-  return { contrib: r.contrib, label: r.label, order: r.order, entry: r.entry };
+  const place = isStr(r.parent) ? { parent: r.parent } : { section: r.section as string };
+  return { contrib: r.contrib, label: r.label, ...place, order: r.order, entry: r.entry };
 }
 
 /** An interrupt renderer row. The kind (its key) must sit in its contrib's namespace and the
@@ -98,7 +107,32 @@ function asInterruptRenderer(kind: string, v: unknown): ContribInterruptRenderer
   const r = asRecord(v);
   if (!KIND.test(kind) || !isStr(r.contrib) || !isStr(r.entry)) return undefined;
   if (!kind.startsWith(`${r.contrib}.`) || !r.entry.startsWith(`${r.contrib}/ui/`)) return undefined;
-  return { contrib: r.contrib, entry: r.entry };
+  const placement = r.placement === "thread" || r.placement === "overlay" ? r.placement : "approvals";
+  return { contrib: r.contrib, entry: r.entry, placement };
+}
+
+const ANCHOR_ID = /^[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*)*$/;
+const ROUTE = /^(chat|settings|settings\/[a-z][a-z0-9-]*|view\/[a-z][a-z0-9-]*)$/;
+const oneOf = <T extends string>(v: unknown, allowed: readonly T[]): T | null =>
+  allowed.includes(v as T) ? (v as T) : null;
+
+/** An anchor row; an unknown reveal step is dropped alone. */
+function asAnchor(id: string, v: unknown): ContribAnchor | undefined {
+  const r = asRecord(v);
+  if (!ANCHOR_ID.test(id) || !isStr(r.label)) return undefined;
+  if (r.contrib != null && !isStr(r.contrib)) return undefined;
+  const rv = asRecord(r.reveal);
+  const reveal: AnchorReveal = {
+    route: typeof rv.route === "string" && ROUTE.test(rv.route) ? rv.route : null,
+    drawer: oneOf(rv.drawer, ["sessions", "panel"] as const),
+    panelTab: oneOf(rv.panelTab, ["session", "approvals"] as const),
+  };
+  return {
+    contrib: isStr(r.contrib) ? r.contrib : null,
+    label: r.label,
+    description: typeof r.description === "string" ? r.description : "",
+    reveal,
+  };
 }
 
 /** A panel row, keyed by its own contrib, so a bad row cannot load another contrib's module. */
@@ -140,7 +174,10 @@ function asView(id: string, v: unknown): ContribView | undefined {
   if (!VIEW_ID.test(id) || !isStr(r.contrib) || !isStr(r.label) || !isStr(r.entry)) return undefined;
   if (typeof r.order !== "number" || !Number.isFinite(r.order)) return undefined;
   if (!r.entry.startsWith(`${r.contrib}/ui/`)) return undefined;
-  return { contrib: r.contrib, label: r.label, order: r.order, entry: r.entry };
+  const view: ContribView = { contrib: r.contrib, label: r.label, order: r.order, entry: r.entry, switcher: r.switcher !== false };
+  // A malformed badge drops only the badge, not the view.
+  if (isStr(r.badge) && r.badge.startsWith(`${r.contrib}/ui/`)) view.badge = r.badge;
+  return view;
 }
 
 /** Keep the rows that validate, drop the ones that don't. */
@@ -164,7 +201,10 @@ function parse(doc: unknown): ContribManifest {
     approvals: rows(d.approvals, asApproval),
     settingsTabs: rows(d.settingsTabs, (v, id) => asSettingsTab(id, v)),
     interruptRenderers: rows(d.interruptRenderers, (v, kind) => asInterruptRenderer(kind, v)),
+    anchors: rows(d.anchors, (v, id) => asAnchor(id, v)),
     panels: rows(d.panels, (v, contrib) => asPanel(contrib, v)),
+    sidebar: rows(d.sidebar, (v, contrib) => asPanel(contrib, v)),
+    threadHeaders: rows(d.threadHeaders, (v, contrib) => asPanel(contrib, v)),
     markdownFences: rows(d.markdownFences, (v, lang) => asMarkdownFence(lang, v)),
     markdownSyntax: rows(d.markdownSyntax, (v, contrib) => asMarkdownSyntax(contrib, v)),
     linkViews: rows(d.linkViews, (v, contrib) => asLinkView(contrib, v)),
@@ -230,9 +270,24 @@ export function contribInterruptRenderers(): Record<string, ContribInterruptRend
   return manifest.interruptRenderers;
 }
 
+/** Elements an agent may point at, by anchor id (anchors.ts). */
+export function contribAnchors(): Record<string, ContribAnchor> {
+  return manifest.anchors;
+}
+
 /** Contrib right-panel tabs, by contrib name. */
 export function contribPanels(): Record<string, ContribPanel> {
   return manifest.panels;
+}
+
+/** Contrib sidebar items, by contrib name. */
+export function contribSidebar(): Record<string, ContribSidebarItem> {
+  return manifest.sidebar;
+}
+
+/** Contrib headers drawn atop every thread, by contrib name. */
+export function contribThreadHeaders(): Record<string, ContribSidebarItem> {
+  return manifest.threadHeaders;
 }
 
 /** Contrib fenced-block renderers, by fence language. */

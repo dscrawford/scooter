@@ -55,7 +55,11 @@ export interface ContribSettingsTab {
   contrib: string;
   /** Sidebar label. */
   label: string;
-  /** Sort key; the built-ins take 10, 20, … */
+  /** Its sidebar section, an id from SETTINGS_SECTIONS in view.ts; unset when `parent` is. */
+  section?: string;
+  /** A built-in tab it is drawn inside, as a section, instead of having a sidebar row. */
+  parent?: string;
+  /** Sort key within its section or parent; the built-ins take 10, 30, 50. */
   order: number;
   /** `<contrib>/ui/<file>.tsx`, the key into the lazy module table (contribTabs.ts). */
   entry: string;
@@ -67,6 +71,27 @@ export interface ContribInterruptRenderer {
   contrib: string;
   /** `<contrib>/ui/<file>.tsx`, a key of contribTabs.tsx's module table. */
   entry: string;
+  /** Where the card is drawn. */
+  placement: "approvals" | "thread" | "overlay";
+}
+
+/** What to open before an anchor is on screen. */
+export interface AnchorReveal {
+  /** `chat`, `settings`, `settings/<tab>` or `view/<id>`; null stays put. */
+  route: string | null;
+  /** The drawer to open on a narrow screen. */
+  drawer: "sessions" | "panel" | null;
+  /** The right panel tab to select. */
+  panelTab: "session" | "approvals" | null;
+}
+
+/** A named element an agent may point at (contrib/ui-anchors.nix). */
+export interface ContribAnchor {
+  /** The contrib it belongs to; null for the core's own. */
+  contrib: string | null;
+  label: string;
+  description: string;
+  reveal: AnchorReveal;
 }
 
 /** A contrib's section in the Session tab, keyed by contrib name. */
@@ -80,6 +105,9 @@ export interface ContribPanel {
   /** `<contrib>/ui/<file>.tsx`, the key into the lazy module table (contribTabs.tsx). */
   entry: string;
 }
+
+/** A contrib's item in the sidebar, keyed by contrib name; the same shape as a panel row. */
+export type ContribSidebarItem = ContribPanel;
 
 /** A contrib's renderer for one fenced code block language, keyed by that language. */
 export interface ContribMarkdownFence {
@@ -106,10 +134,14 @@ export interface ContribMarkdownSyntax {
 export interface ContribView {
   /** The contrib that declared it. */
   contrib: string;
-  /** Its name in the header's view switcher. */
+  /** Its name in the sidebar's nav. */
   label: string;
-  /** Sort key among contrib views in the switcher. */
+  /** Sort key among contrib views in the sidebar's nav. */
   order: number;
+  /** Listed in the sidebar's nav; false leaves it reachable only by its URL. */
+  switcher: boolean;
+  /** `<contrib>/ui/<file>.tsx` whose default export is a hook returning the nav link's count. */
+  badge?: string;
   /** `<contrib>/ui/<file>.tsx`, the key into the lazy module table (contribTabs.tsx). */
   entry: string;
 }
@@ -131,8 +163,14 @@ export interface ContribManifest {
   settingsTabs: Record<string, ContribSettingsTab>;
   /** Contrib interrupt renderers, keyed by request kind. */
   interruptRenderers: Record<string, ContribInterruptRenderer>;
+  /** Elements an agent may point at, keyed by anchor id. */
+  anchors: Record<string, ContribAnchor>;
   /** Contrib Session-tab sections, keyed by contrib name. */
   panels: Record<string, ContribPanel>;
+  /** Contrib sidebar items, keyed by contrib name. */
+  sidebar: Record<string, ContribSidebarItem>;
+  /** Headers drawn atop every thread, by contrib name. */
+  threadHeaders: Record<string, ContribSidebarItem>;
   /** Contrib fenced-block renderers, keyed by fence language. */
   markdownFences: Record<string, ContribMarkdownFence>;
   /** Markdown syntax rows, by contrib name. */

@@ -22,7 +22,7 @@
     # disabled, so it also covers "a disabled contrib has no tab".
     ui.settingsTabs = [{
       label = "Echo";
-      order = 60;
+      section = "integrations";
       entry = "ui/SettingsTab.tsx";
       api = true;
     }];
@@ -31,6 +31,7 @@
     ui.views.echo = {
       label = "Echo";
       entry = "ui/View.tsx";
+      badge = "ui/ViewBadge.tsx";
     };
 
     # The fixture for contrib system tasks: `scooter.systemTasks.echo-greet` while echo

@@ -16,8 +16,12 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
+import { VersionApi } from "@kubernetes/client-node";
+
 import { createAguiServer, interruptResult } from "./agui/server.js";
 import { parseBlockingTools } from "./agent/blockingTools.js";
+import { parseSensitiveTools } from "./agent/sensitiveTools.js";
+import { parseGatedCardKinds } from "./agent/gatedCards.js";
 import { createGrantsRelay } from "./grants.js";
 import {
   createManagementApi,
@@ -34,7 +38,8 @@ import { createRemoteAgentUi } from "./acp/remoteAgentOneliner.js";
 import { createPgRemoteAgentStore } from "./acp/remoteAgentStore.js";
 import type { AcpProvider } from "./acp/provider.js";
 import { historyAfterCompaction, compactConversation } from "./session/compaction.js";
-import { createK8sProvisioner, parseVolumeClaims, type K8sProvisioner } from "./session/k8sProvisioner.js";
+import { createK8sProvisioner, defaultKubeConfig, parseVolumeClaims, type K8sProvisioner } from "./session/k8sProvisioner.js";
+import { checkSandboxConfinement } from "./session/sandboxConfinement.js";
 import { createWarmStoreReserver } from "./session/warmStore.js";
 import type { SandboxResources } from "./session/resources.js";
 import { brokerAuthHeaders as sharedBrokerAuthHeaders } from "./session/brokerAuth.js";
@@ -87,7 +92,8 @@ import {
   shadowedNames,
   type Skill,
 } from "./agent/skills.js";
-import { BASH_TIMEOUT_MAX_S, createSdkAcpClient } from "@scooter/claude-sdk-provider";
+import { BASH_TIMEOUT_MAX_S, createSdkAcpClient, summarizeConversation } from "@scooter/claude-sdk-provider";
+import { APPROVAL_SUMMARY_BRIEF, describeApproval } from "./session/approvalSummary.js";
 import { ensureGooseConfig } from "./agent/gooseConfig.js";
 import { catalogFromEnv, availableIds, contextLimitOf, modelAllowedFor, defaultFor, type ModelCatalog } from "./agent/models.js";
 import { createJobManager, noticeTail, type JobStatus, type JobRegistry } from "./session/jobManager.js";
@@ -97,7 +103,9 @@ import { createHookRunner, parseHooks } from "./hooks/runner.js";
 import { createSkillProviderRegistry, parseSkillProviders, type SkillProviderDef } from "./agent/skillProviders.js";
 import type { HookDef, HookRunner } from "./hooks/types.js";
 import { createPgFolderReader } from "./hooks/folderReader.js";
+import { createGettingStartedReader } from "./hooks/gettingStarted.js";
 import { createPgUserHookSettingsStore } from "./hooks/userHookSettingsStore.js";
+import { createPgUserHookStore, userHookDef } from "./hooks/userHookStore.js";
 import { loadServiceTheme } from "./theme/serviceTheme.js";
 import { createPgUserThemeStore } from "./theme/userThemeStore.js";
 import { ADMIN_ROLE, RoleDirectory, createPgRoleMemberStore, parseRoles } from "./auth/roles.js";
@@ -127,7 +135,7 @@ import { createSandboxToolsEndpoint, SANDBOX_TOOLS_SERVER } from "./agent/sandbo
 import { readSandboxFileBase64, IMAGE_MAX_BYTES, type ImageToolsWiring } from "./agent/imageTools.js";
 import type { VideoToolsWiring } from "./agent/videoTools.js";
 import type { ConversationToolsWiring } from "./agent/conversationTools.js";
-import { createBrokerMcpProxy } from "./agent/brokerMcpProxy.js";
+import { CONV_TOKEN_HEADER, createBrokerMcpProxy } from "./agent/brokerMcpProxy.js";
 import { createSandboxMcpProxy } from "./agent/sandboxMcpProxy.js";
 import { createMcpServerRegistry, offeredMcpServers, type OfferedMcpServer } from "./agent/mcpServerRegistry.js";
 import {
@@ -148,6 +156,7 @@ import { createResourceLookup } from "./agent/resourceMapping.js";
 import { parseScooterEnv } from "./config/scooterEnv.js";
 import { resolverFromEnv, type AsyncIdentityResolver } from "./auth/identity.js";
 import { createWebhooksCallerVerifier } from "./auth/webhooksCaller.js";
+import { callerAuthFromEnv, type CallerVerdict } from "./auth/callerAuth.js";
 import { withIdentityStore, createPgIdentityStore } from "./auth/identityStore.js";
 import { withAlbVerification } from "./auth/albVerify.js";
 import type { IncomingMessage } from "node:http";
@@ -202,6 +211,10 @@ export interface AgentHostConfig {
   themesDir: string;
   /** Agent tools contribs make wait on the user, from BLOCKING_TOOLS_JSON. */
   blockingTools?: Record<string, BlockingTool>;
+  /** Tools whose disclosed values history keeps only a reference of, from SENSITIVE_TOOLS_JSON. */
+  sensitiveTools?: ReadonlySet<string>;
+  /** Card kinds only the broker may raise, from GATED_CARD_KINDS_JSON. */
+  gatedCardKinds?: ReadonlySet<string>;
   /** Deployment hooks, from AGENT_HOOKS_JSON. */
   hooks?: HookDef[];
   /** Skill providers, from SKILL_PROVIDERS_JSON. */
@@ -287,6 +300,8 @@ export function configFromEnv(): AgentHostConfig & AgentHostConfigExtra {
     skillsDir: process.env.SKILLS_DIR ?? "/etc/agent-sandbox/skills",
     themesDir: process.env.THEMES_DIR ?? "/etc/scooter/themes",
     blockingTools: parseBlockingTools(process.env.BLOCKING_TOOLS_JSON, (m) => hostLog.warn(m)),
+    sensitiveTools: parseSensitiveTools(process.env.SENSITIVE_TOOLS_JSON, (m) => hostLog.warn(m)),
+    gatedCardKinds: parseGatedCardKinds(process.env.GATED_CARD_KINDS_JSON),
     hooks: parseHooks(process.env.AGENT_HOOKS_JSON, (m) => hostLog.warn(m)),
     skillProviders: parseSkillProviders(process.env.SKILL_PROVIDERS_JSON, (m) => hostLog.warn(m)),
     maxStopBlocks: Number(process.env.AGENT_HOOKS_MAX_STOP_BLOCKS ?? "") || 3,
@@ -617,6 +632,15 @@ export async function main(
 ): Promise<() => Promise<void>> {
   // Per-conversation service origins (<label>.<SANDBOX_DOMAIN>); undefined keeps /c/<id>/.
   const sandboxOrigins = sandboxOriginsFromEnv();
+  const sandboxUserNamespace = process.env.SANDBOX_USER_NAMESPACE === "1";
+  // Fail fast: an unconfined sandbox's SYS_ADMIN is node root.
+  if (!config.fakeSandbox) {
+    await checkSandboxConfinement({
+      userNamespace: sandboxUserNamespace,
+      allowUnconfined: process.env.SANDBOX_ALLOW_UNCONFINED === "1",
+      serverVersion: () => defaultKubeConfig().makeApiClient(VersionApi).getCode(),
+    });
+  }
   // The provisioner: noop for a fake sandbox (which has no CR to size), else the k8s
   // provisioner, kept typed because it also exposes the size ops.
   const k8sProvisioner: K8sProvisioner | null = config.fakeSandbox
@@ -628,7 +652,7 @@ export async function main(
         // side-loaded local cluster.
         sandboxPullPolicy:
           (process.env.SANDBOX_PULL_POLICY as "Always" | "IfNotPresent" | "Never") || undefined,
-        // The sandbox is the NixOS systemd-PID-1 image, so provision privileged + tmpfs
+        // The sandbox is the NixOS systemd-PID-1 image, so provision SYS_ADMIN + tmpfs
         // /run,/tmp.
         systemdImage: true,
         // RuntimeClass for the sandbox pod (SANDBOX_RUNTIME_CLASS, e.g. "crun"); a
@@ -637,7 +661,7 @@ export async function main(
         sandboxRuntimeClass: process.env.SANDBOX_RUNTIME_CLASS || undefined,
         volumeClaims: parseVolumeClaims(process.env.SANDBOX_VOLUME_CLAIMS),
         // SANDBOX_USER_NAMESPACE=1 runs the sandbox in its own user namespace with an unmasked /proc.
-        sandboxUserNamespace: process.env.SANDBOX_USER_NAMESPACE === "1",
+        sandboxUserNamespace,
         // SANDBOX_UPDATE_POLICY=immediate replaces a running pod on a template change.
         updatePolicy: process.env.SANDBOX_UPDATE_POLICY === "immediate" ? "immediate" : "deferred",
         // SANDBOX_RESOURCES is a JSON {requests,limits} override of the provisioner's
@@ -964,6 +988,10 @@ export async function main(
         : undefined,
   });
 
+  const callerAuth = callerAuthFromEnv(callerVerdictReporter(metrics));
+  server.useCallerAuth(callerAuth);
+  hostLog.info("caller auth", { mode: callerAuth.mode });
+
   // A failed durable append must leave a trace, so record it as a metric an operator can
   // alert on.
   store.onAppendError?.((conversationId) => {
@@ -1003,9 +1031,8 @@ export async function main(
       // Exec + ACP client are connected lazily/asynchronously; the bridge is
       // created synchronously and starts the connection in start().
       const bridge = makeBridge(conversationId, sandbox, config, model, metrics, owner, pickedProvider, sandboxReady);
-      // The agent titles the conversation by emitting <title>…</title> as its
-      // first action; the bridge extracts it -> set it on the conversation.
-      bridge.onTitle((title) => sessions.setTitle(conversationId, title));
+      // The agent names the conversation with a <title>…</title> marker; a later one renames.
+      bridge.onTitle((title, rename) => sessions.setTitle(conversationId, title, { rename }));
       return bridge;
     },
     // After a revive rebuilds the bridge, re-raise any approval interrupts a rollout dropped,
@@ -1110,6 +1137,7 @@ export async function main(
     requestId: string,
     optionId: string,
     approver: ApproverIdentity,
+    result?: Record<string, unknown>,
   ): Promise<void> => {
     const brokerUrl = (process.env.BROKER_URL ?? "").replace(/\/$/, "");
     if (!brokerUrl) {
@@ -1124,7 +1152,7 @@ export async function main(
     }
     // The optionId is the verb; the platform does not interpret the choice.
     const prefix = cfg.brokerPrefix.replace(/\/$/, "");
-    const relay = approverForBroker(approver);
+    const relay = approverForBroker(approver, result);
     const res = await fetch(
       `${brokerUrl}${prefix}/${encodeURIComponent(requestId)}/${encodeURIComponent(optionId)}`,
       { method: "POST", headers: { ...(await brokerAuthHeaders()), ...relay.headers }, body: relay.body },
@@ -1206,6 +1234,8 @@ export async function main(
     : createMemoryAuthorStore({ family: (id) => conversationTree(sessions, id) });
   // Without a database every hook stays on.
   const userHookSettings = agentHostDsn ? createPgUserHookSettingsStore({ db: agentHostDb }) : undefined;
+  // Without a database nobody has hooks of their own.
+  const userHookStore = agentHostDsn ? createPgUserHookStore({ db: agentHostDb }) : undefined;
   // Without a database the theme choice stays in each browser.
   const userThemes = agentHostDsn ? createPgUserThemeStore({ db: agentHostDb }) : undefined;
   // Without a database only Nix lists role members.
@@ -1213,7 +1243,7 @@ export async function main(
   const roleMembers = agentHostDsn ? createPgRoleMemberStore({ db: agentHostDb }) : undefined;
   const roles = new RoleDirectory(declaredRoles, roleMembers);
   if (declaredRoles.get(ADMIN_ROLE)!.members.length === 0) {
-    hostLog.warn("scooter.roles.admin lists nobody; the Admin Area is hidden until an admin is configured");
+    hostLog.warn("scooter.roles.admin lists nobody; the Users and Roles tabs are hidden until an admin is configured");
   }
   /** Ask the broker to re-read role members and sync OpenFGA now. */
   const nudgeBrokerRoles = async (): Promise<void> => {
@@ -1223,10 +1253,16 @@ export async function main(
     if (!res.ok) throw new Error(`broker /roles/sync answered ${res.status}`);
   };
   const hookFolders = agentHostDsn && (config.hooks ?? []).length > 0 ? createPgFolderReader({ db: agentHostDb }) : undefined;
+  const gettingStartedPath = process.env.GETTING_STARTED_PATH ?? "";
+  const gettingStartedOf =
+    gettingStartedPath && process.env.BROKER_URL && (config.hooks ?? []).length > 0
+      ? createGettingStartedReader({ brokerUrl: process.env.BROKER_URL, path: gettingStartedPath, headers: brokerAuthHeaders })
+      : undefined;
   const hooksLog = logger("hooks");
   hostLog.info("conversation hooks", {
     hooks: (config.hooks ?? []).map((h) => `${h.id}@${h.event}`),
     opt_outs: userHookSettings ? "postgres" : "none",
+    user_hooks: userHookStore ? "postgres" : "none",
   });
 
   const hookRunnerFor = (
@@ -1236,9 +1272,11 @@ export async function main(
     owner?: string,
   ): HookRunner | undefined => {
     const hooks = config.hooks ?? [];
-    if (hooks.length === 0) return undefined;
+    const mine = userHookStore && owner ? userHookStore : undefined;
+    if (hooks.length === 0 && !mine) return undefined;
     return createHookRunner({
       hooks,
+      ...(mine ? { userHooks: async () => (await mine.listEnabled(owner!)).map(userHookDef) } : {}),
       exec,
       ...(config.fakeSandbox ? {} : { sandboxReady: () => sandboxPodReady(sandbox) }),
       disabled: async () => {
@@ -1250,12 +1288,14 @@ export async function main(
         hooksLog.info("hook ran", {
           conversation_id: conversationId,
           hook: rec.id,
+          ...(rec.source ? { source: rec.source } : {}),
           event: rec.event,
           decision: rec.decision,
           duration_ms: rec.ms,
           ...(rec.error ? { error: rec.error } : {}),
         });
-        metrics.hookRun?.({ event: rec.event, hook: rec.id, decision: rec.decision });
+        // User hook names are free text, so they share one metric label.
+        metrics.hookRun?.({ event: rec.event, hook: rec.source === "user" ? "user" : rec.id, decision: rec.decision });
       },
     });
   };
@@ -1275,6 +1315,41 @@ export async function main(
   // Every pod lookup waits out a cold start as long as setup does.
   const podWaitMs = config.sandboxWaitMs > 0 ? config.sandboxWaitMs : 90_000;
 
+  const convTokenSecret = process.env.CONV_TOKEN_SECRET ?? "";
+  const brokerTokenPath = process.env.BROKER_TOKEN_PATH ?? "/var/run/secrets/broker/token";
+  /** This pod's broker SA token, re-read since kubelet rotates it. */
+  const brokerSaToken = async (): Promise<string | undefined> => {
+    try {
+      const { readFile } = await import("node:fs/promises");
+      return (await readFile(brokerTokenPath, "utf8")).trim();
+    } catch (err) {
+      // ENOENT is local dev; anything else must not go unauthenticated silently.
+      if ((err as { code?: string })?.code !== "ENOENT") {
+        hostLog.warn("could not read the broker SA token; the broker will reject our calls", {
+          path: brokerTokenPath,
+          error: formatError(err),
+        });
+      }
+      return undefined;
+    }
+  };
+  // The broker base URL; unset, agent-tools calls fail with a clear error.
+  const brokerUrl = (process.env.BROKER_URL ?? "").replace(/\/$/, "");
+  /** GETs a broker path as one conversation: SA token plus conversation token. */
+  const fetchBrokerAs = async (conversationId: string, path: string, signal: AbortSignal): Promise<string> => {
+    const sa = await brokerSaToken();
+    const res = await fetch(`${brokerUrl}/${path}`, {
+      signal,
+      headers: {
+        ...(sa ? { Authorization: `Bearer ${sa}` } : {}),
+        [CONV_TOKEN_HEADER]: mintConvToken(conversationId, convTokenSecret),
+      },
+    });
+    const body = await res.text();
+    if (!res.ok) throw new Error(`broker ${path}: HTTP ${res.status}: ${body.slice(0, 300)}`);
+    return body;
+  };
+
   // The fake sandbox runs no providers.
   const skillProviders = config.fakeSandbox ? [] : (config.skillProviders ?? []);
   hostLog.info("skill providers", { providers: skillProviders.map((p) => p.id) });
@@ -1282,6 +1357,8 @@ export async function main(
     providers: skillProviders,
     sandboxFor: (id) => sessions.get(id)?.sandbox,
     connect: (ref) => connectSandbox(ref, { readyDeadlineMs: podWaitMs }),
+    ready: (ref) => sandboxPodReady(ref),
+    ...(brokerUrl && convTokenSecret ? { fetchBroker: fetchBrokerAs } : {}),
   });
 
   const lastDropped = new Map<string, string>();
@@ -1325,9 +1402,6 @@ export async function main(
         cleanupTtlMs: Number(process.env.BACKGROUND_JOB_TTL_MS ?? 10 * 60 * 1000),
       })
     : undefined;
-
-  // The broker base URL for the agent-tools; unset, calls fail with a clear error.
-  const brokerUrl = (process.env.BROKER_URL ?? "").replace(/\/$/, "");
 
   // Identity resolution, composed as layers over the base resolver (base -> [ALB signature
   // verify] -> [sub->email store + static map]), with verification before the store so an
@@ -1610,7 +1684,53 @@ export async function main(
   };
 
   /** Untaint, make-private, seal and workspace cards are answered here. */
-  const resolveApproval = (sessionId: string, contrib: string, requestId: string, optionId: string, approver: ApproverIdentity) =>
+  /** Summarize a summary-less request from the conversation and store it broker-side. */
+  const describeApprovalForBroker = (conversationId: string, contrib: string, requestId: string) =>
+    describeApproval(
+      {
+        readEvents: (id) => store.readEvents(id as SessionId),
+        summarize: process.env.CLAUDE_CODE_OAUTH_TOKEN
+          ? (turns) =>
+              summarizeConversation(turns, {
+                model: sessions.get(conversationId as SessionId)?.model ?? config.model ?? "claude-sonnet-4-5",
+                oauthToken: process.env.CLAUDE_CODE_OAUTH_TOKEN!,
+                claudeCodePath: process.env.CLAUDE_CODE_COMMAND,
+                brief: APPROVAL_SUMMARY_BRIEF,
+              })
+          : undefined,
+        title: async (id) => {
+          const t = sessions.get(id as SessionId)?.title;
+          return isPlaceholderTitle(t) ? undefined : t;
+        },
+        post: async (c, id, summary) => {
+          const brokerUrl = (process.env.BROKER_URL ?? "").replace(/\/$/, "");
+          const cfg = approvalContribs[c];
+          if (!brokerUrl || !cfg) throw new Error(`no broker route for contrib '${c}'`);
+          const res = await fetch(
+            `${brokerUrl}${cfg.brokerPrefix.replace(/\/$/, "")}/${encodeURIComponent(id)}/summary`,
+            {
+              method: "POST",
+              headers: { ...(await brokerAuthHeaders()), "content-type": "application/json" },
+              body: JSON.stringify({ summary }),
+            },
+          );
+          if (!res.ok) throw new Error(`broker answered ${res.status}`);
+        },
+        warn: (msg, fields) => hostLog.warn(msg, fields),
+      },
+      conversationId,
+      contrib,
+      requestId,
+    );
+
+  const resolveApproval = (
+    sessionId: string,
+    contrib: string,
+    requestId: string,
+    optionId: string,
+    approver: ApproverIdentity,
+    result?: Record<string, unknown>,
+  ) =>
     contrib === UNTAINT_CONTRIB
       ? answerUntaint(sessionId, requestId, optionId, approver)
       : contrib === MAKE_PRIVATE_CONTRIB
@@ -1619,7 +1739,7 @@ export async function main(
           ? answerSealFromLog(sessionId, requestId, optionId, approver)
           : contrib === WORKSPACE_EXPAND_CONTRIB
             ? answerWorkspace(sessionId, requestId, optionId, approver)
-            : resolveApprovalForBroker(sessionId, contrib, requestId, optionId, approver);
+            : resolveApprovalForBroker(sessionId, contrib, requestId, optionId, approver, result);
 
   // One HTTP client to the scheduler service, shared by the agent MCP tools and the UI
   // settings proxy, with every call scoped to an owner.
@@ -1680,8 +1800,6 @@ export async function main(
     maxRunningPerHost: envLimit("SUBAGENT_MAX_RUNNING_PER_HOST", DEFAULT_SUBAGENT_LIMITS.maxRunningPerHost),
   });
 
-  const convTokenSecret = process.env.CONV_TOKEN_SECRET ?? "";
-  const brokerTokenPath = process.env.BROKER_TOKEN_PATH ?? "/var/run/secrets/broker/token";
   const imageToolsWiring: ImageToolsWiring | undefined = config.fakeSandbox ? undefined : { client: sandboxClientFor };
   const videoToolsWiring: VideoToolsWiring | undefined = config.fakeSandbox
     ? undefined
@@ -1727,23 +1845,7 @@ export async function main(
           brokerMcpUrl,
           resolveConversation: (req) => resolveConversation(req, convTokenSecret),
           mintConvToken: (conversationId) => mintConvToken(conversationId, convTokenSecret),
-          saToken: async () => {
-            // Re-read per request, since kubelet rotates the projected token on disk.
-            try {
-              const { readFile } = await import("node:fs/promises");
-              return (await readFile(brokerTokenPath, "utf8")).trim();
-            } catch (err) {
-              // ENOENT is the local/dev case; anything else must not silently downgrade to an
-              // unauthenticated call.
-              if ((err as { code?: string })?.code !== "ENOENT") {
-                hostLog.warn("could not read the broker SA token; the broker will reject MCP calls", {
-                  path: brokerTokenPath,
-                  error: formatError(err),
-                });
-              }
-              return undefined;
-            }
-          },
+          saToken: brokerSaToken,
         })
       : undefined;
   if (!brokerMcpProxy) {
@@ -1915,6 +2017,15 @@ export async function main(
     // 1) Fast path — the run is still live and holding this interrupt.
     if (answer()) return { ok: true };
 
+    // Misrouted: leave it pending for the owner pod.
+    if (await sessions.hostedElsewhere(sessionId as SessionId)) {
+      hostLog.warn("resume: another pod hosts this conversation; leaving the answer pending", {
+        conversation_id: sessionId,
+        interrupt_id: entry.interruptId,
+      });
+      return { ok: false, reason: "the conversation just moved to another server; answer it again" };
+    }
+
     // 2) Approvals block no run: answer from the log, to the broker.
     const approval = loggedApproval(
       await collectEventsSafe(store.readEvents(sessionId as SessionId)),
@@ -2081,6 +2192,7 @@ export async function main(
       userSkills: userSkillStore,
       hooks: config.hooks,
       userHookSettings,
+      userHookStore,
       themesDir: config.themesDir,
       userThemes,
       // Settings tabs reach their contrib's broker half as the signed-in user.
@@ -2153,7 +2265,37 @@ export async function main(
       answerInterrupt: resumeInterrupt,
       // Relay the user's answer to the contrib that asked, shared with the revive re-raise.
       resolveApproval,
+      describeApproval: describeApprovalForBroker,
       grants,
+      approvalInbox: {
+        contribs: approvalContribs,
+        fetch: async (path, approver) => {
+          const auth = await brokerAuth();
+          if (!auth) return null;
+          const relay = approverForBroker(approver);
+          const res = await fetch(`${auth.url}${path}`, {
+            method: "POST",
+            headers: { ...auth.headers, ...relay.headers },
+            body: relay.body,
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.json();
+        },
+        conversation: async (key) => {
+          const conv = sessions.get(key as SessionId) ?? (await sessions.getBySandboxKey(key));
+          if (!conv) return undefined;
+          // A subagent is as private as its root.
+          const access = await rootAccess(conv.id);
+          return {
+            id: conv.id,
+            title: conv.title,
+            visibility: access?.visibility ?? conv.visibility ?? "shared",
+            ...(conv.origin ? { origin: conv.origin } : {}),
+          };
+        },
+        person: identityStore ? (id) => identityStore.get(id) : undefined,
+        warn: (msg, fields) => hostLog.warn(msg, fields),
+      },
       canApproveRequest: async (sessionId, contrib, requestId, approver) => {
         if (contrib === UNTAINT_CONTRIB || contrib === MAKE_PRIVATE_CONTRIB || contrib === SEAL_CONTRIB || contrib === WORKSPACE_EXPAND_CONTRIB) {
           const owner = (await rootAccess(sessionId))?.owner;
@@ -2459,7 +2601,8 @@ export async function main(
       { commandTimeoutMs: config.commandTimeoutMs },
     );
     const hookRunner = hookRunnerFor(conversationId, exec, sandbox, owner);
-    const hasPreToolHooks = (config.hooks ?? []).some((h) => h.event === "PreToolUse");
+    // Any of the owner's hooks could be PreToolUse.
+    const hasPreToolHooks = (config.hooks ?? []).some((h) => h.event === "PreToolUse") || (!!userHookStore && !!owner);
     const floorTag = floorTagOf(config);
     const usingClaude = floorTag === "claude-code";
     // Per-conversation model override: GOOSE_MODEL (and its GOOSE_CONTEXT_LIMIT) in the
@@ -2729,6 +2872,8 @@ export async function main(
         skillsDir: config.skillsDir,
         agentName: config.agentName,
         blockingTools: config.blockingTools,
+        sensitiveTools: config.sensitiveTools,
+        gatedCardKinds: config.gatedCardKinds,
         agent: cfg.agent,
         sandbox,
         mcpServers,
@@ -2762,6 +2907,7 @@ export async function main(
         return c !== undefined && !c.userTitled && isPlaceholderTitle(c.title);
       },
       folder: hookFolders ? () => hookFolders.folderOf(owner ?? "", conversationId) : undefined,
+      gettingStarted: gettingStartedOf ? () => gettingStartedOf(conversationId) : undefined,
       onRunComplete: ({ acpSessionId, durationMs, outcome }) => {
         // Attribute cost to the conversation owner, resolving the email async without
         // blocking the run.
@@ -2880,4 +3026,24 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       hostLog.errorWith("fatal", err);
       process.exit(1);
     });
+}
+
+const CALLER_WARN_INTERVAL_MS = 60_000;
+
+/** Counts each caller-auth verdict and warns about failures at most once a minute. */
+function callerVerdictReporter(metrics: MetricsSink): (verdict: CallerVerdict, req: import("node:http").IncomingMessage) => void {
+  const warnedAt = new Map<CallerVerdict, number>();
+  return (verdict, req) => {
+    metrics.callerAuth?.({ result: verdict });
+    if (verdict === "ok") return;
+    const now = Date.now();
+    if (now - (warnedAt.get(verdict) ?? 0) < CALLER_WARN_INTERVAL_MS) return;
+    warnedAt.set(verdict, now);
+    hostLog.warn("request without an authenticated caller", {
+      verdict,
+      http_method: req.method,
+      path: new URL(req.url ?? "/", "http://x").pathname,
+      remote_address: req.socket.remoteAddress,
+    });
+  };
 }

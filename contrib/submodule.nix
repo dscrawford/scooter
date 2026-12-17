@@ -85,6 +85,49 @@ let
     };
   };
 
+  # One step of the onboarding tour: something to show or set up.
+  onboardingStepModule = {
+    options = {
+      enable = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Offer this step. A deployment sets it false to drop the step.";
+      };
+      title = mkOption {
+        type = types.str;
+        example = "Let Scooter use your SSH key";
+        description = "The step's checklist line, in a few words.";
+      };
+      why = mkOption {
+        type = types.str;
+        example = "So it can push to your repos and reach your servers as you.";
+        description = "Why the user would want it, in a sentence the agent can say.";
+      };
+      order = mkOption {
+        type = types.int;
+        default = 100;
+        description = "Sort key in the tour; ties sort by id.";
+      };
+      settingsTab = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "ssh";
+        description = "The settings tab the agent opens with `settings_show` for this step.";
+      };
+      anchor = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "settings.ssh";
+        description = "The UI anchor the agent highlights for this step.";
+      };
+      optional = mkOption {
+        type = types.bool;
+        default = false;
+        description = "The tour counts as finished without it.";
+      };
+    };
+  };
+
   # One contrib settings page. `entry` is a string, not a path, so reading the
   # registry never copies a .tsx into the store.
   settingsTabModule = {
@@ -105,10 +148,36 @@ let
         example = "Personalization";
         description = "The tab's name in the settings sidebar.";
       };
+      section = mkOption {
+        # SETTINGS_SECTIONS in services/ui/src/view.ts, minus admin.
+        type = types.nullOr (types.enum [ "appearance" "sandbox" "identity" "integrations" ]);
+        default = null;
+        example = "identity";
+        description = ''
+          The sidebar heading the tab sits under: `appearance` (Appearance), `sandbox`
+          (Sandbox Customization), `identity` (Identity) or `integrations` (Integrations).
+          Set exactly one of `section` and `parent`.
+        '';
+      };
+      parent = mkOption {
+        # SETTINGS_TABS in services/ui/src/view.ts, minus admin.
+        type = types.nullOr (types.enum [ "appearance" "skills" "hooks" "tasks" "claude" ]);
+        default = null;
+        example = "skills";
+        description = ''
+          A built-in tab to draw this one inside, as a section below the built-in's own
+          content, instead of giving it a sidebar row. Its URL then opens the parent tab.
+          Use it when the tab configures the same thing as a built-in one. Set exactly
+          one of `section` and `parent`.
+        '';
+      };
       order = mkOption {
         type = types.int;
         default = 100;
-        description = "Sort key in the sidebar. Built-in tabs take 10, 20, … 50; ties sort by id.";
+        description = ''
+          Sort key within its section, or among the sections in its `parent`. Built-in
+          tabs take 10, 30 and 50; ties sort by id.
+        '';
       };
       entry = mkOption {
         type = types.str;
@@ -178,12 +247,12 @@ let
       label = mkOption {
         type = types.str;
         example = "Roadmap";
-        description = "The view's name in the header's view switcher.";
+        description = "The view's name in the sidebar's nav.";
       };
       order = mkOption {
         type = types.int;
         default = 100;
-        description = "Sort key among contrib views in the switcher, after Chat; ties sort by id.";
+        description = "Sort key among contrib views in the sidebar's nav; ties sort by id.";
       };
       entry = mkOption {
         type = types.str;
@@ -201,6 +270,55 @@ let
           Open the /contrib-api relays to this contrib's broker routes, for itself and per
           conversation, as a settings tab's or panel's `api` does. Needs
           `services.broker.enable`.
+        '';
+      };
+      switcher = mkOption {
+        type = types.bool;
+        default = true;
+        description = "List the view in the sidebar's nav. False leaves it reachable only by its URL.";
+      };
+      badge = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "ui/useRoadmapCount.tsx";
+        description = ''
+          A count drawn as a red pill on the view's nav link, such as requests waiting on
+          the user. The module, relative to this contrib's directory and inside its `ui/`,
+          default-exports a React hook taking no arguments and returning a number; zero or
+          less draws nothing. Same import rules as `entry`.
+        '';
+      };
+    };
+  };
+
+  # An item this contrib adds to the sidebar, above the conversation list.
+  sidebarModule = {
+    options = {
+      label = mkOption {
+        type = types.str;
+        example = "Getting started";
+        description = "What the item is, in a few words; its anchor's label.";
+      };
+      order = mkOption {
+        type = types.int;
+        default = 100;
+        description = "Sort key among contribs' sidebar items; ties sort by contrib name.";
+      };
+      entry = mkOption {
+        type = types.str;
+        example = "ui/SidebarItem.tsx";
+        description = ''
+          The item's module, relative to this contrib's directory and inside its `ui/`.
+          Its default export is a React component with no props; it renders nothing
+          when it has nothing to show. Same import rules as a settings tab's `entry`.
+        '';
+      };
+      api = mkOption {
+        type = types.bool;
+        default = false;
+        description = ''
+          Open the /contrib-api relay to this contrib's broker routes, as a settings
+          tab's `api` does. Needs `services.broker.enable`.
         '';
       };
     };
@@ -256,6 +374,71 @@ let
         Its default export is a React component taking `InterruptRendererProps` from
         @/src/contrib/sdk. Same import rules as a settings tab's `entry`.
       '';
+    };
+    options.placement = mkOption {
+      type = types.enum [ "approvals" "thread" "overlay" ];
+      default = "approvals";
+      description = ''
+        Where the card is drawn: in the Approvals tab, at the end of the chat thread,
+        or over the whole app (for a coachmark, say), only for the conversation's
+        owner while it is open. Thread and overlay cards don't count toward the
+        Approvals badge.
+      '';
+    };
+    options.requires = mkOption {
+      type = types.listOf (types.enum (import ./permissions.nix { inherit lib; }).conditionNames);
+      default = [ ];
+      example = [ "sealed" ];
+      description = ''
+        What the conversation must be for a card of this kind to be raised, with the
+        same meanings as a permission rule's `requires`. The broker checks it when
+        the request is made and when the card is shown again after a restart; a card
+        already open stays open. Only for kinds raised through the broker's approvals,
+        so a kind an `agent.blockingTools` entry sends can't set it.
+      '';
+    };
+  };
+
+  # One named element the agent can point the user at.
+  anchorModule = {
+    options = {
+      label = mkOption {
+        type = types.str;
+        example = "Board columns";
+        description = "What the element is, in a few words.";
+      };
+      description = mkOption {
+        type = types.str;
+        default = "";
+        description = "What it does, in a sentence the agent can read to the user.";
+      };
+      reveal = mkOption {
+        default = { };
+        description = "What to open before the element is on screen.";
+        type = types.submodule {
+          options = {
+            route = mkOption {
+              type = types.nullOr types.str;
+              default = null;
+              example = "settings/ssh";
+              description = ''
+                Where to go first: `chat`, `settings`, `settings/<tab>` or `view/<id>`.
+                Null stays where the user is.
+              '';
+            };
+            drawer = mkOption {
+              type = types.nullOr (types.enum [ "sessions" "panel" ]);
+              default = null;
+              description = "The drawer to open on a narrow screen: the conversation list or the right panel.";
+            };
+            panelTab = mkOption {
+              type = types.nullOr (types.enum [ "session" "approvals" ]);
+              default = null;
+              description = "The right panel's tab to select.";
+            };
+          };
+        };
+      };
     };
   };
 
@@ -332,7 +515,7 @@ let
         type = types.listOf (types.submodule settingsTabModule);
         default = [ ];
         example = literalExpression ''
-          [{ label = "Personalization"; entry = "ui/SettingsTab.tsx"; }]
+          [{ label = "Personalization"; section = "identity"; entry = "ui/SettingsTab.tsx"; }]
         '';
         description = ''
           Pages this contrib adds under /settings. Compiled into the main UI bundle
@@ -350,11 +533,25 @@ let
           { "${name}.questions" = { entry = "ui/QuestionCard.tsx"; }; }
         '';
         description = ''
-          Cards this contrib draws in the Approvals tab, keyed by request kind. A
+          Cards this contrib draws, keyed by request kind. A
           pending request whose `kind` is listed here renders with this module
           instead of the plain option buttons, which stay underneath if it fails to
           load. Every kind must start with `${name}.`. Checked by
           contrib/interrupt-renderers.nix.
+        '';
+      };
+
+      anchors = mkOption {
+        type = types.attrsOf (types.submodule anchorModule);
+        default = { };
+        example = literalExpression ''
+          { "${name}.columns" = { label = "Board columns"; description = "One per stage."; reveal.route = "view/${name}"; }; }
+        '';
+        description = ''
+          Elements of this contrib's UI the agent may point at, keyed by id. Each
+          element carries `data-tour="<id>"`. Every id must start with `${name}.`.
+          Settings tabs, the panel section and views get anchors without one. Checked
+          by contrib/ui-anchors.nix.
         '';
       };
 
@@ -365,6 +562,28 @@ let
           { label = "Shares"; entry = "ui/Panel.tsx"; api = true; }
         '';
         description = "This contrib's section in the right-hand panel's Session tab. Checked by contrib/conversation-ui.nix.";
+      };
+
+      sidebar = mkOption {
+        type = types.nullOr (types.submodule sidebarModule);
+        default = null;
+        example = literalExpression ''
+          { label = "Getting started"; entry = "ui/SidebarItem.tsx"; api = true; }
+        '';
+        description = "This contrib's item in the sidebar, under New conversation. Checked by contrib/conversation-ui.nix.";
+      };
+
+      threadHeader = mkOption {
+        type = types.nullOr (types.submodule sidebarModule);
+        default = null;
+        example = literalExpression ''
+          { label = "Welcome"; entry = "ui/Welcome.tsx"; api = true; }
+        '';
+        description = ''
+          Drawn at the top of every conversation's thread, above its messages, as soon as it
+          opens. Its component takes no props, reads the conversation with
+          `useOpenConversation`, and renders nothing where it has nothing to say. Checked by contrib/conversation-ui.nix.
+        '';
       };
 
       linkView = mkOption {
@@ -424,8 +643,8 @@ let
     };
 
     config.enable = lib.mkDefault
-      (config.source != null || config.sources != { } || config.tools != { } || config.settingsTabs != [ ] || config.interruptRenderers != { }
-        || config.panel != null || config.linkView != null || config.markdownFences != { } || config.markdownSyntax != null || config.views != { });
+      (config.source != null || config.sources != { } || config.tools != { } || config.settingsTabs != [ ] || config.interruptRenderers != { } || config.anchors != { }
+        || config.panel != null || config.sidebar != null || config.linkView != null || config.markdownFences != { } || config.markdownSyntax != null || config.views != { });
   };
 
   # One recurring task this contrib ships, built by mkScooterTask (contrib/tasks.nix)
@@ -593,7 +812,8 @@ in
 
     pyModule = mkOption {
       type = types.str;
-      default = "scooter_contrib_${name}";
+      # A Python identifier: ask-user's is scooter_contrib_ask_user.
+      default = "scooter_contrib_${lib.replaceStrings [ "-" ] [ "_" ] name}";
       readOnly = true;
       description = "Import name. Fixed by convention; entry points resolve through it.";
     };
@@ -623,6 +843,18 @@ in
             The Claude provider sends the call's input as a request of `kind`, waits,
             and merges the user's result object into the tool's input. Rendered into
             the agent-host's `BLOCKING_TOOLS_JSON` by modules/platform.nix.
+          '';
+        };
+        options.sensitiveTools = mkOption {
+          type = types.listOf types.str;
+          default = [ ];
+          example = [ "k8s_secret_reveal" ];
+          description = ''
+            Agent tools whose results may disclose secrets. When such a tool returns a
+            `{"scooter_sensitive": {"reference", "summary", "value"}}` envelope, the agent
+            sees it all, but the conversation's history keeps only `reference` and
+            `summary`, and later echoes of the values are scrubbed. Rendered into the
+            agent-host's `SENSITIVE_TOOLS_JSON` by modules/platform.nix.
           '';
         };
         options.hooks = mkOption {
@@ -853,6 +1085,19 @@ in
       });
     };
 
+    onboarding.steps = mkOption {
+      type = types.attrsOf (types.submodule onboardingStepModule);
+      default = { };
+      example = literalExpression ''
+        { ssh-key = { title = "Let Scooter use your SSH key"; why = "So it can push as you."; settingsTab = "ssh"; }; }
+      '';
+      description = ''
+        Steps this contrib adds to the onboarding tour, keyed by an id unique across
+        contribs. A deployment reorders or drops one by setting it here. Read only by
+        the tour contrib, which checks each `settingsTab` and `anchor` exists.
+      '';
+    };
+
     skills = mkOption {
       type = types.attrsOf types.path;
       default = { };
@@ -941,7 +1186,9 @@ in
       description = ''
         What the agent may do through this contrib's credential: a catalog of named
         capabilities and allow/deny rule layers over them, checked on every request
-        before the credential is added.
+        before the credential is added. A `tokenproxy` with no capabilities and no
+        `tokenproxy.readOnly` or `tokenproxy.methods` warns at render until
+        `unclassified` says whether anything goes (`allow`) or nothing does (`deny`).
       '';
       type = types.submodule { inherit (import ./permissions.nix { inherit lib; }) options; };
     };

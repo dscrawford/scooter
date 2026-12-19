@@ -242,6 +242,33 @@ def find_expired_sandboxes(
     ]
 
 
+def find_excess_sandboxes(
+    sandboxes: list[SandboxRef],
+    reapable: set[str],
+    pvc_sizes: dict[str, int],
+    budget_bytes: int,
+) -> list[str]:
+    """Reapable suspended sandboxes past the newest that fit `budget_bytes` of PVCs, oldest first; 0 disables."""
+    if budget_bytes <= 0:
+        return []
+    newest_first = sorted(
+        (
+            sb
+            for sb in sandboxes
+            if sb.name in reapable
+            and sb.operating_mode == "Suspended"
+            and sb.suspended_seconds is not None
+        ),
+        key=lambda sb: (sb.suspended_seconds, sb.name),
+    )
+    used = 0
+    for i, sb in enumerate(newest_first):
+        used += pvc_sizes.get(f"workspace-{sb.name}", 0) + pvc_sizes.get(f"scooter-rw-{sb.name}", 0)
+        if used > budget_bytes:
+            return [sb.name for sb in reversed(newest_first[i:])]
+    return []
+
+
 def find_orphans(
     sandboxes: list[SandboxRef],
     referenced: set[str],

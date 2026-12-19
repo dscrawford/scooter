@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from kubernetes import client, config
+from kubernetes.utils import parse_quantity
 
 from .logging_config import format_error
 from .reconcile import Pod, SandboxRef
@@ -213,6 +214,14 @@ class ControllerK8s:
     def list_pvc_names(self) -> set[str]:
         core, _, _ = _apis()
         return {p.metadata.name for p in core.list_namespaced_persistent_volume_claim(self.namespace).items}
+
+    def list_pvc_sizes(self) -> dict[str, int]:
+        """Each PVC's requested storage in bytes."""
+        core, _, _ = _apis()
+        return {
+            p.metadata.name: int(parse_quantity(((p.spec.resources and p.spec.resources.requests) or {}).get("storage", "0")))
+            for p in core.list_namespaced_persistent_volume_claim(self.namespace).items
+        }
 
     def delete_pvc(self, name: str) -> None:
         """Delete a PVC, tolerating one already gone."""

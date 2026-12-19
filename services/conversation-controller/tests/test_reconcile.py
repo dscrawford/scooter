@@ -12,6 +12,7 @@ from conversation_controller.reconcile import (
     find_orphans,
     find_expired_overlays,
     find_expired_sandboxes,
+    find_excess_sandboxes,
     desired_replicas,
     demand_of,
     Detach,
@@ -400,3 +401,47 @@ def test_sandbox_with_unknown_suspend_time_is_kept():
 
 def test_zero_sandbox_retention_disables_the_reaper():
     assert find_expired_sandboxes([_sb("conv-old", 365 * DAY)], {"conv-old"}, 0) == []
+
+
+
+# --- find_excess_sandboxes (the storage budget) --------------------------------
+
+GIB = 1 << 30
+
+
+def _sizes(**gib):
+    return {f"workspace-{n.replace('_', '-')}": g * GIB for n, g in gib.items()}
+
+
+def test_excess_keeps_the_newest_within_budget_and_returns_the_rest_oldest_first():
+    sbs = [_sb("conv-b", 2 * DAY), _sb("conv-d", 4 * DAY), _sb("conv-a", 1 * DAY), _sb("conv-c", 3 * DAY)]
+    reapable = {"conv-a", "conv-b", "conv-c", "conv-d"}
+    sizes = _sizes(conv_a=20, conv_b=20, conv_c=20, conv_d=20)
+    assert find_excess_sandboxes(sbs, reapable, sizes, 45 * GIB) == ["conv-d", "conv-c"]
+
+
+def test_excess_counts_both_pvcs_of_a_sandbox():
+    sbs = [_sb("conv-a", 1 * DAY), _sb("conv-b", 2 * DAY)]
+    sizes = {"workspace-conv-a": 20 * GIB, "scooter-rw-conv-a": 60 * GIB, "workspace-conv-b": 20 * GIB}
+    assert find_excess_sandboxes(sbs, {"conv-a", "conv-b"}, sizes, 90 * GIB) == ["conv-b"]
+
+
+def test_excess_does_not_count_sandboxes_whose_rows_forbid_reaping():
+    sbs = [_sb("conv-starred", 0.5 * DAY), _sb("conv-a", 1 * DAY), _sb("conv-b", 2 * DAY)]
+    sizes = _sizes(conv_starred=500, conv_a=20, conv_b=20)
+    assert find_excess_sandboxes(sbs, {"conv-a", "conv-b"}, sizes, 30 * GIB) == ["conv-b"]
+
+
+def test_excess_ignores_running_and_unknown_suspend_time():
+    sbs = [_sb("conv-live", 9 * DAY, mode="Running"), _sb("conv-x", None), _sb("conv-a", 1 * DAY)]
+    sizes = _sizes(conv_live=20, conv_x=20, conv_a=20)
+    assert find_excess_sandboxes(sbs, {"conv-live", "conv-x", "conv-a"}, sizes, 20 * GIB) == []
+
+
+def test_excess_under_budget_is_empty():
+    assert find_excess_sandboxes([_sb("conv-a", DAY)], {"conv-a"}, _sizes(conv_a=20), 1024 * GIB) == []
+
+
+def test_zero_budget_disables_the_cap():
+    sbs = [_sb("conv-a", DAY), _sb("conv-b", 2 * DAY)]
+    assert find_excess_sandboxes(sbs, {"conv-a", "conv-b"}, _sizes(conv_a=20, conv_b=20), 0) == []

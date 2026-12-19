@@ -100,14 +100,14 @@ in
         conversations are never reaped. 0 disables.
       '';
     };
-    sandboxKeepNewest = mkOption {
+    sandboxStorageBudgetGiB = mkOption {
       type = types.int;
       default = 0;
       description = ''
-        Cap on suspended root sandboxes kept: beyond the newest N (by suspend time), the
-        oldest are reaped as `sandboxRetentionSeconds` would, whatever their age, so a busy
-        week cannot exhaust storage. Starred, hosted and running conversations are neither
-        counted nor reaped. 0 disables.
+        Storage budget for suspended root sandboxes: once their PVC requests add up to more
+        than this, the oldest (by suspend time) are reaped as `sandboxRetentionSeconds` would,
+        whatever their age, so a busy week cannot exhaust storage. Starred, hosted and running
+        conversations are neither counted nor reaped. 0 disables.
       '';
     };
     # --- agent-host autoscaling -------------------------------------------
@@ -434,7 +434,7 @@ in
                   { name = "ORPHAN_GRACE_SECONDS"; value = toString ccfg.orphanGraceSeconds; }
                   { name = "OVERLAY_RETENTION_SECONDS"; value = toString ccfg.overlayRetentionSeconds; }
                   { name = "SANDBOX_RETENTION_SECONDS"; value = toString ccfg.sandboxRetentionSeconds; }
-                  { name = "SANDBOX_KEEP_NEWEST"; value = toString ccfg.sandboxKeepNewest; }
+                  { name = "SANDBOX_STORAGE_BUDGET_GIB"; value = toString ccfg.sandboxStorageBudgetGiB; }
                   # Agent-host autoscaler (leader-only, single writer of agent-host replicas).
                   { name = "AUTOSCALE_AGENT_HOST"; value = if ccfg.autoscale then "1" else "0"; }
                   { name = "AGENT_HOST_MIN_REPLICAS"; value = toString ccfg.minReplicas; }

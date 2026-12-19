@@ -369,9 +369,9 @@ def reap_overlays(k8s, retention_seconds: float) -> list[str]:
 SANDBOX_REAP_BATCH = 20
 
 
-def reap_sandboxes(k8s, rows, retention_seconds: float, now_ms: int, keep_newest: int = 0) -> list[str]:
-    """Delete suspended sandboxes idle past retention or beyond the newest `keep_newest`, with both their PVCs; the conversations stay."""
-    if retention_seconds <= 0 and keep_newest <= 0:
+def reap_sandboxes(k8s, rows, retention_seconds: float, now_ms: int, budget_bytes: int = 0) -> list[str]:
+    """Delete suspended sandboxes idle past retention or past the newest that fit `budget_bytes`, with both their PVCs; the conversations stay."""
+    if retention_seconds <= 0 and budget_bytes <= 0:
         return []
     sandboxes = k8s.list_sandboxes()
     cutoff_of: dict[str, int] = {}
@@ -383,12 +383,12 @@ def reap_sandboxes(k8s, rows, retention_seconds: float, now_ms: int, keep_newest
             return []
         for name in find_expired_sandboxes(sandboxes, reapable, retention_seconds):
             cutoff_of[name] = cutoff
-    if keep_newest > 0:
+    if budget_bytes > 0:
         idle = rows.reapable_sandboxes(now_ms)
         if idle is None:
-            logger.warning("skipping sandbox cap: conversations rows unreadable", extra=_C)
+            logger.warning("skipping sandbox budget: conversations rows unreadable", extra=_C)
         else:
-            for name in find_excess_sandboxes(sandboxes, idle, keep_newest):
+            for name in find_excess_sandboxes(sandboxes, idle, k8s.list_pvc_sizes(), budget_bytes):
                 cutoff_of.setdefault(name, now_ms)
     reaped: list[str] = []
     for name, cutoff in list(cutoff_of.items())[:SANDBOX_REAP_BATCH]:

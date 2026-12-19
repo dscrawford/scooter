@@ -61,11 +61,11 @@ def run(cfg: Config, stop: threading.Event) -> None:
                         reap_overlays(k8s, cfg.overlay_retention_seconds)
                     except Exception:  # noqa: BLE001
                         logger.exception("overlay-reaper pass failed", extra={**_C, "will_retry_next_tick": True})
-                if (cfg.sandbox_retention_seconds > 0 or cfg.sandbox_keep_newest > 0) and time.monotonic() - last_sandbox_reap >= _REAP_INTERVAL_S:
+                if (cfg.sandbox_retention_seconds > 0 or cfg.sandbox_storage_budget_gib > 0) and time.monotonic() - last_sandbox_reap >= _REAP_INTERVAL_S:
                     last_sandbox_reap = time.monotonic()
                     try:
                         reap_sandboxes(
-                            k8s, rows, cfg.sandbox_retention_seconds, int(time.time() * 1000), cfg.sandbox_keep_newest
+                            k8s, rows, cfg.sandbox_retention_seconds, int(time.time() * 1000), cfg.sandbox_storage_budget_gib << 30
                         )
                     except Exception:  # noqa: BLE001
                         logger.exception("sandbox-reaper pass failed", extra={**_C, "will_retry_next_tick": True})

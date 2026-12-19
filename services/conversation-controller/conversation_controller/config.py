@@ -32,8 +32,8 @@ class Config:
     overlay_retention_seconds: float = 7 * 86400.0
     # Delete an idle, suspended, unstarred root sandbox after this long; 0 disables.
     sandbox_retention_seconds: float = 28 * 86400.0
-    # Also delete those beyond the newest N suspended, whatever their age; 0 disables.
-    sandbox_keep_newest: int = 0
+    # Also delete the oldest once suspended sandboxes' PVCs exceed this, whatever their age; 0 disables.
+    sandbox_storage_budget_gib: int = 0
     # Agent-host autoscaling: the controller scales the agent-host Deployment to fit demand, so
     # no HPA may also write its replicas.
     autoscale: bool = True
@@ -57,7 +57,7 @@ class Config:
             orphan_grace_seconds=float(os.environ.get("ORPHAN_GRACE_SECONDS", "600")),
             overlay_retention_seconds=float(os.environ.get("OVERLAY_RETENTION_SECONDS", str(7 * 86400))),
             sandbox_retention_seconds=float(os.environ.get("SANDBOX_RETENTION_SECONDS", str(28 * 86400))),
-            sandbox_keep_newest=int(os.environ.get("SANDBOX_KEEP_NEWEST", "0")),
+            sandbox_storage_budget_gib=int(os.environ.get("SANDBOX_STORAGE_BUDGET_GIB", "0")),
             autoscale=os.environ.get("AUTOSCALE_AGENT_HOST", "1") != "0",
             min_replicas=int(os.environ.get("AGENT_HOST_MIN_REPLICAS", "2")),
             max_replicas=int(os.environ.get("AGENT_HOST_MAX_REPLICAS", "10")),

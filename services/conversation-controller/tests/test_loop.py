@@ -61,6 +61,7 @@ class FakeK8s(RowStore):
         self.suspends = []                      # [sandbox_name] per suspend_sandbox
         self.reclaimed = []                     # [sandbox_name] per reclaim_sandbox_pod
         self.pvcs = set()                       # PVC names
+        self.pvc_sizes = {}                     # PVC name -> requested bytes
         self.deleted_pvcs = []                  # [pvc_name] per delete_pvc
 
     def set_pod_deletion_cost(self, name, cost):
@@ -91,6 +92,9 @@ class FakeK8s(RowStore):
 
     def list_pvc_names(self):
         return set(self.pvcs)
+
+    def list_pvc_sizes(self):
+        return dict(self.pvc_sizes)
 
     def delete_pvc(self, name):
         if name == "scooter-rw-conv-boom":
@@ -963,31 +967,41 @@ def test_reap_sandboxes_one_failure_does_not_abort_the_pass():
     assert reap_sandboxes(k, ReapableRows({"conv-boom", "conv-ok"}), 7 * 86400.0, now_ms=0) == ["conv-ok"]
 
 
-def test_reap_sandboxes_keep_newest_reaps_past_the_cap_regardless_of_age():
-    k = FakeK8s([], [], sandboxes=[_suspended("conv-a", 1), _suspended("conv-b", 2), _suspended("conv-c", 3)])
+GIB = 1 << 30
+
+
+def _budget_k8s(*suspended):
+    k = FakeK8s([], [], sandboxes=[_suspended(n, d) for n, d in suspended])
+    k.pvc_sizes = {f"workspace-{n}": 20 * GIB for n, _ in suspended}
+    k.pvcs = set(k.pvc_sizes)
+    return k
+
+
+def test_reap_sandboxes_budget_reaps_past_it_regardless_of_age():
+    k = _budget_k8s(("conv-a", 1), ("conv-b", 2), ("conv-c", 3))
     rows = ReapableRows({"conv-a", "conv-b", "conv-c"})
     now_ms = 10 * 86_400_000
-    assert reap_sandboxes(k, rows, 7 * 86400.0, now_ms=now_ms, keep_newest=1) == ["conv-c", "conv-b"]
+    assert reap_sandboxes(k, rows, 7 * 86400.0, now_ms=now_ms, budget_bytes=25 * GIB) == ["conv-c", "conv-b"]
     assert k.deleted_trees == ["conv-c", "conv-b"]
-    # The cap reads every idle row, not just those past the age cutoff.
+    # The budget reads every idle row, not just those past the age cutoff.
     assert now_ms in rows.cutoffs
 
 
-def test_reap_sandboxes_keep_newest_does_not_double_reap_an_aged_sandbox():
-    k = FakeK8s([], [], sandboxes=[_suspended("conv-old", 8), _suspended("conv-new", 1)])
+def test_reap_sandboxes_budget_does_not_double_reap_an_aged_sandbox():
+    k = _budget_k8s(("conv-old", 8), ("conv-new", 1))
     rows = ReapableRows({"conv-old", "conv-new"})
-    assert reap_sandboxes(k, rows, 7 * 86400.0, now_ms=10 * 86_400_000, keep_newest=1) == ["conv-old"]
+    assert reap_sandboxes(k, rows, 7 * 86400.0, now_ms=10 * 86_400_000, budget_bytes=25 * GIB) == ["conv-old"]
 
 
-def test_reap_sandboxes_keep_newest_works_with_age_retention_disabled():
-    k = FakeK8s([], [], sandboxes=[_suspended("conv-a", 1), _suspended("conv-b", 2)])
-    assert reap_sandboxes(k, ReapableRows({"conv-a", "conv-b"}), 0, now_ms=0, keep_newest=1) == ["conv-b"]
+def test_reap_sandboxes_budget_works_with_age_retention_disabled():
+    k = _budget_k8s(("conv-a", 1), ("conv-b", 2))
+    assert reap_sandboxes(k, ReapableRows({"conv-a", "conv-b"}), 0, now_ms=0, budget_bytes=25 * GIB) == ["conv-b"]
 
 
-def test_reap_sandboxes_keep_newest_spares_one_revived_since_the_batch_read():
-    k = FakeK8s([], [], sandboxes=[_suspended("conv-a", 1), _suspended("conv-b", 2)])
+def test_reap_sandboxes_budget_spares_one_revived_since_the_batch_read():
+    k = _budget_k8s(("conv-a", 1), ("conv-b", 2))
     rows = ReapableRows({"conv-a", "conv-b"}, revived={"conv-b"})
-    assert reap_sandboxes(k, rows, 0, now_ms=0, keep_newest=1) == []
+    assert reap_sandboxes(k, rows, 0, now_ms=0, budget_bytes=25 * GIB) == []
 
 
 def test_notify_revive_presents_the_caller_token(tmp_path, monkeypatch):

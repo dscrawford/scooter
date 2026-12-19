@@ -242,6 +242,27 @@ def find_expired_sandboxes(
     ]
 
 
+def find_excess_sandboxes(
+    sandboxes: list[SandboxRef],
+    reapable: set[str],
+    keep_newest: int,
+) -> list[str]:
+    """Reapable suspended sandboxes beyond the `keep_newest` most recently suspended, oldest first; 0 disables."""
+    if keep_newest <= 0:
+        return []
+    suspended = sorted(
+        (
+            sb
+            for sb in sandboxes
+            if sb.name in reapable
+            and sb.operating_mode == "Suspended"
+            and sb.suspended_seconds is not None
+        ),
+        key=lambda sb: (sb.suspended_seconds, sb.name),
+    )
+    return [sb.name for sb in reversed(suspended[keep_newest:])]
+
+
 def find_orphans(
     sandboxes: list[SandboxRef],
     referenced: set[str],

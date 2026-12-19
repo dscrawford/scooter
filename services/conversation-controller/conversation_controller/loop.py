@@ -23,6 +23,7 @@ from .reconcile import (
     reconcile,
     find_orphans,
     find_expired_sandboxes,
+    find_excess_sandboxes,
     find_expired_overlays,
     desired_replicas,
     deletion_costs,
@@ -368,18 +369,29 @@ def reap_overlays(k8s, retention_seconds: float) -> list[str]:
 SANDBOX_REAP_BATCH = 20
 
 
-def reap_sandboxes(k8s, rows, retention_seconds: float, now_ms: int) -> list[str]:
-    """Delete idle suspended sandboxes and both their PVCs; the conversations stay."""
-    if retention_seconds <= 0:
+def reap_sandboxes(k8s, rows, retention_seconds: float, now_ms: int, keep_newest: int = 0) -> list[str]:
+    """Delete suspended sandboxes idle past retention or beyond the newest `keep_newest`, with both their PVCs; the conversations stay."""
+    if retention_seconds <= 0 and keep_newest <= 0:
         return []
-    cutoff = now_ms - int(retention_seconds * 1000)
-    reapable = rows.reapable_sandboxes(cutoff)
-    if reapable is None:
-        logger.warning("skipping sandbox reap: conversations rows unreadable", extra=_C)
-        return []
-    expired = find_expired_sandboxes(k8s.list_sandboxes(), reapable, retention_seconds)
+    sandboxes = k8s.list_sandboxes()
+    cutoff_of: dict[str, int] = {}
+    if retention_seconds > 0:
+        cutoff = now_ms - int(retention_seconds * 1000)
+        reapable = rows.reapable_sandboxes(cutoff)
+        if reapable is None:
+            logger.warning("skipping sandbox reap: conversations rows unreadable", extra=_C)
+            return []
+        for name in find_expired_sandboxes(sandboxes, reapable, retention_seconds):
+            cutoff_of[name] = cutoff
+    if keep_newest > 0:
+        idle = rows.reapable_sandboxes(now_ms)
+        if idle is None:
+            logger.warning("skipping sandbox cap: conversations rows unreadable", extra=_C)
+        else:
+            for name in find_excess_sandboxes(sandboxes, idle, keep_newest):
+                cutoff_of.setdefault(name, now_ms)
     reaped: list[str] = []
-    for name in expired[:SANDBOX_REAP_BATCH]:
+    for name, cutoff in list(cutoff_of.items())[:SANDBOX_REAP_BATCH]:
         # A message may have revived it since the batch read.
         if name not in (rows.reapable_sandboxes(cutoff, only=name) or set()):
             continue

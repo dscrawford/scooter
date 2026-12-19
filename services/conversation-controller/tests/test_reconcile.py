@@ -12,6 +12,7 @@ from conversation_controller.reconcile import (
     find_orphans,
     find_expired_overlays,
     find_expired_sandboxes,
+    find_excess_sandboxes,
     desired_replicas,
     demand_of,
     Detach,
@@ -400,3 +401,30 @@ def test_sandbox_with_unknown_suspend_time_is_kept():
 
 def test_zero_sandbox_retention_disables_the_reaper():
     assert find_expired_sandboxes([_sb("conv-old", 365 * DAY)], {"conv-old"}, 0) == []
+
+
+# --- find_excess_sandboxes (the keep-newest-N cap) -----------------------------
+
+
+def test_excess_keeps_the_newest_and_returns_the_rest_oldest_first():
+    sbs = [_sb("conv-b", 2 * DAY), _sb("conv-d", 4 * DAY), _sb("conv-a", 1 * DAY), _sb("conv-c", 3 * DAY)]
+    reapable = {"conv-a", "conv-b", "conv-c", "conv-d"}
+    assert find_excess_sandboxes(sbs, reapable, 2) == ["conv-d", "conv-c"]
+
+
+def test_excess_does_not_count_sandboxes_whose_rows_forbid_reaping():
+    sbs = [_sb("conv-starred", 0.5 * DAY), _sb("conv-a", 1 * DAY), _sb("conv-b", 2 * DAY)]
+    assert find_excess_sandboxes(sbs, {"conv-a", "conv-b"}, 1) == ["conv-b"]
+
+
+def test_excess_ignores_running_and_unknown_suspend_time():
+    sbs = [_sb("conv-live", 9 * DAY, mode="Running"), _sb("conv-x", None), _sb("conv-a", 1 * DAY)]
+    assert find_excess_sandboxes(sbs, {"conv-live", "conv-x", "conv-a"}, 1) == []
+
+
+def test_excess_under_the_cap_is_empty():
+    assert find_excess_sandboxes([_sb("conv-a", DAY)], {"conv-a"}, 5) == []
+
+
+def test_zero_keep_newest_disables_the_cap():
+    assert find_excess_sandboxes([_sb("conv-a", DAY), _sb("conv-b", 2 * DAY)], {"conv-a", "conv-b"}, 0) == []

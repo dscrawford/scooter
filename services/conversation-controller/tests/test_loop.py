@@ -963,6 +963,33 @@ def test_reap_sandboxes_one_failure_does_not_abort_the_pass():
     assert reap_sandboxes(k, ReapableRows({"conv-boom", "conv-ok"}), 7 * 86400.0, now_ms=0) == ["conv-ok"]
 
 
+def test_reap_sandboxes_keep_newest_reaps_past_the_cap_regardless_of_age():
+    k = FakeK8s([], [], sandboxes=[_suspended("conv-a", 1), _suspended("conv-b", 2), _suspended("conv-c", 3)])
+    rows = ReapableRows({"conv-a", "conv-b", "conv-c"})
+    now_ms = 10 * 86_400_000
+    assert reap_sandboxes(k, rows, 7 * 86400.0, now_ms=now_ms, keep_newest=1) == ["conv-c", "conv-b"]
+    assert k.deleted_trees == ["conv-c", "conv-b"]
+    # The cap reads every idle row, not just those past the age cutoff.
+    assert now_ms in rows.cutoffs
+
+
+def test_reap_sandboxes_keep_newest_does_not_double_reap_an_aged_sandbox():
+    k = FakeK8s([], [], sandboxes=[_suspended("conv-old", 8), _suspended("conv-new", 1)])
+    rows = ReapableRows({"conv-old", "conv-new"})
+    assert reap_sandboxes(k, rows, 7 * 86400.0, now_ms=10 * 86_400_000, keep_newest=1) == ["conv-old"]
+
+
+def test_reap_sandboxes_keep_newest_works_with_age_retention_disabled():
+    k = FakeK8s([], [], sandboxes=[_suspended("conv-a", 1), _suspended("conv-b", 2)])
+    assert reap_sandboxes(k, ReapableRows({"conv-a", "conv-b"}), 0, now_ms=0, keep_newest=1) == ["conv-b"]
+
+
+def test_reap_sandboxes_keep_newest_spares_one_revived_since_the_batch_read():
+    k = FakeK8s([], [], sandboxes=[_suspended("conv-a", 1), _suspended("conv-b", 2)])
+    rows = ReapableRows({"conv-a", "conv-b"}, revived={"conv-b"})
+    assert reap_sandboxes(k, rows, 0, now_ms=0, keep_newest=1) == []
+
+
 def test_notify_revive_presents_the_caller_token(tmp_path, monkeypatch):
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer

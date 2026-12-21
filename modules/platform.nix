@@ -246,6 +246,9 @@ let
 
   # Kinds only the broker may raise: it checks `requires`.
   gatedCardKinds = builtins.attrNames (import ../contrib/card-requires.nix { inherit lib; } config.contribs);
+  # The notification topics enabled contribs publish, for TOPICS_JSON.
+  contribTopics = import ../contrib/topics.nix { inherit lib; }
+    (lib.filterAttrs (_: c: c.enable) config.contribs);
 
   # Deployment hooks plus enabled contribs' (`<contrib>.<id>`), for AGENT_HOOKS_JSON.
   agentHooks =
@@ -1715,6 +1718,20 @@ in
           writers = [ "agent-host" ];
           note = "The background-job registry. Was jobs.json on the emptyDir that every rollout wipes.";
         };
+        event_queue = {
+          writers = [ "agent-host" "webhooks" ];
+          note = "Events every producer appends; agent-host matches them against subscriptions.";
+        };
+        conversation_subscriptions = {
+          writers = [ "agent-host" ];
+          readers = [ "conversation-router" ];
+          note = "What each conversation listens for on the event queue.";
+        };
+        conversation_notifications = {
+          writers = [ "agent-host" ];
+          readers = [ "conversation-router" ];
+          note = "Matched events per conversation: the agent's inbox and delivery state.";
+        };
         conversations = {
           writers = [ "agent-host" "conversation-router" "conversation-controller" ];
           note = ''
@@ -1817,6 +1834,8 @@ in
 
     # The broker reads its users' conversation placements.
     scooter.postgres.grants.broker = [ (grantFor "broker" "agent_host") ];
+    # The webhooks service appends machine events to the event queue.
+    scooter.postgres.grants.webhooks = [ (grantFor "webhooks" "agent_host") ];
 
     # mkMerge, not //: the optional UI and ingress blocks also define `deployments` /
     # `services`, and a shallow update would drop agent-host.
@@ -2069,6 +2088,7 @@ in
                   # Scheduled-task MCP tools, proxied to the scheduler service and scoped
                   # to the conversation owner.
                   { name = "SCHEDULER_URL"; value = "http://agent-scheduler.${cfg.namespace}.svc.cluster.local:8080"; }
+                  { name = "SCHEDULER_TOKEN_PATH"; value = "/var/run/secrets/scheduler/token"; }
                 ] ++ lib.optional (cfg.scheduler.relayKey != "")
                     { name = "SCHEDULER_RELAY_KEY"; value = cfg.scheduler.relayKey; })
                 ++ lib.optional (!cfg.fakeAgent)
@@ -2184,6 +2204,9 @@ in
                 ++ lib.optional (gatedCardKinds != [ ])
                   # Kinds an agent may not raise itself.
                   { name = "GATED_CARD_KINDS_JSON"; value = builtins.toJSON gatedCardKinds; }
+                ++ lib.optional (contribTopics != [ ])
+                  # Notification topics enabled contribs publish, for subscribe to check against.
+                  { name = "TOPICS_JSON"; value = builtins.toJSON contribTopics; }
                 ++ lib.optional (linkTypeAliases != { })
                   # Canonical resourceType per source, so links upsert onto one row.
                   { name = "LINK_TYPE_ALIASES_JSON"; value = builtins.toJSON linkTypeAliases; }
@@ -2305,6 +2328,8 @@ in
                 ++ [
                   { name = "conversation-router-token"; mountPath = "/var/run/secrets/conversation-router"; readOnly = true; }
                 ]
+                ++ lib.optional cfg.scheduler.enable
+                  { name = "scheduler-token"; mountPath = "/var/run/secrets/scheduler"; readOnly = true; }
                 ++ lib.optional cfg.warmStore.enable
                   { name = "warm-store-token"; mountPath = "/var/run/secrets/warm-store"; readOnly = true; };
                 readinessProbe.httpGet = { path = "/healthz"; port = "agui"; };
@@ -2336,6 +2361,10 @@ in
                 { name = "conversation-router-token";
                   projected.sources = [{ serviceAccountToken = { audience = "scooter-router"; path = "token"; }; }]; }
               ]
+              ++ lib.optional cfg.scheduler.enable
+                # The scheduler's /tasks API checks this audience with a TokenReview.
+                { name = "scheduler-token";
+                  projected.sources = [{ serviceAccountToken = { audience = "agent-scheduler"; path = "token"; }; }]; }
               ++ lib.optional cfg.warmStore.enable
                 # Audience `warm-store`, which the controller's /reserve checks.
                 { name = "warm-store-token";

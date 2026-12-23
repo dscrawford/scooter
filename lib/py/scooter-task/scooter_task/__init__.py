@@ -55,19 +55,30 @@ class TaskContext:
     _loop: asyncio.AbstractEventLoop | None = None
 
     async def spawn(
-        self, *, owner: str | None, prompt: str, title: str | None = None, model: str | None = None
+        self,
+        *,
+        owner: str | None,
+        prompt: str,
+        title: str | None = None,
+        model: str | None = None,
+        oneshot: bool = False,
     ) -> str | None:
         """Open a conversation as `owner` with `source: "system"`, and record it on this run.
+
+        A `oneshot` conversation deletes itself, with its sandbox and volumes, once its run ends.
 
         Returns the conversation id, or None on a dry run. Raises SpawnError when the
         agent-host refuses; a task that fans out catches it to carry on with the rest.
         """
         model = model or self.model
         if self.dry_run:
-            self.log.info("dry run: would spawn", extra={"owner": owner, "task_title": title, "model": model})
+            self.log.info(
+                "dry run: would spawn",
+                extra={"owner": owner, "task_title": title, "model": model, "oneshot": oneshot},
+            )
             return None
         conversation_id = await self.scooter.spawn_conversation(
-            owner, prompt, title=title, model=model, source="system"
+            owner, prompt, title=title, model=model, source="system", oneshot=oneshot
         )
         self.spawned.append(conversation_id)
         self.log.info("spawned", extra={"owner": owner, "conversation_id": conversation_id, "model": model})

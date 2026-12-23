@@ -17,12 +17,14 @@ class _Fake:
     def __init__(self, refuse: str | None = None):
         self.refuse = refuse
         self.prompts: list[dict] = []
+        self.creates: list[dict] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content) if request.content else {}
         if request.url.path == "/users":
             return httpx.Response(200, json={"users": [{"id": "alice"}, {"id": "bob"}, {"id": ""}]})
         if request.url.path == "/conversations":
+            self.creates.append(body)
             if body.get("owner") == self.refuse:
                 return httpx.Response(403)
             return httpx.Response(201, json={"id": f"conv-{body['owner']}"})
@@ -54,6 +56,18 @@ def test_owner_spawns_for_each_named_user(fake):
     assert r.exit_code == 0, r.output
     assert [p["owner"] for p in fake.prompts] == ["alice", "carol"]
     assert {p["source"] for p in fake.prompts} == {"system"}
+
+
+def test_oneshot_marks_each_conversation_oneshot(fake):
+    r = run("--owner", "alice", "--oneshot", "--prompt", "hi")
+    assert r.exit_code == 0, r.output
+    assert [c.get("oneshot") for c in fake.creates] == [True]
+
+
+def test_conversations_are_kept_by_default(fake):
+    r = run("--owner", "alice", "--prompt", "hi")
+    assert r.exit_code == 0, r.output
+    assert "oneshot" not in fake.creates[0]
 
 
 def test_per_user_spawns_for_every_known_user(fake, tmp_path):

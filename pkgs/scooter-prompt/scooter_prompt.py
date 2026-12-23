@@ -2,6 +2,7 @@
 
     scooter-prompt --owner alice --prompt "Check the CI dashboard" --title "CI check"
     scooter-prompt --per-user --prompt-file ./digest.md --title "Weekly digest"
+    scooter-prompt --owner alice --oneshot --prompt "Triage failing pods"
 
 Each conversation is owned by the user it is for and recorded on the scheduler run. A
 shell task can put this in its runtimeInputs to talk to Scooter without a client.
@@ -21,6 +22,7 @@ from scooter_task import SpawnError, TaskContext, task
 @click.option("--prompt", help="The prompt.")
 @click.option("--prompt-file", type=click.Path(exists=True, dir_okay=False), help="Read the prompt from a file.")
 @click.option("--title", help="The conversations' title.")
+@click.option("--oneshot", is_flag=True, help="Delete each conversation, with its storage, once its run ends.")
 async def main(
     ctx: TaskContext,
     owners: tuple[str, ...],
@@ -28,6 +30,7 @@ async def main(
     prompt: str | None,
     prompt_file: str | None,
     title: str | None,
+    oneshot: bool,
 ) -> None:
     """Open a conversation for one or more users from a prompt."""
     if (prompt is None) == (prompt_file is None):
@@ -40,7 +43,7 @@ async def main(
     failed: list[str] = []
     for owner in targets:
         try:
-            await ctx.spawn(owner=owner, prompt=text, title=title)
+            await ctx.spawn(owner=owner, prompt=text, title=title, oneshot=oneshot)
         except SpawnError as e:
             # One user's failure must not cost everyone after them their conversation.
             ctx.log.error("spawn failed", extra={"owner": owner, "error": str(e)})

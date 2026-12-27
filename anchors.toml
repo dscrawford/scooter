@@ -10,3 +10,7 @@ code = "services/agent-host/src/bridge.ts#pump"
 code = "services/agent-host/src/bridge.ts#drainQueue"
 [lifecycle.Crash]
 code = "services/agent-host/src/bridge.ts#stop"
+[lifecycle.SuspendDrain]
+code = "services/agent-host/src/session/manager.ts#suspend"
+[lifecycle.Revive]
+code = "services/agent-host/src/session/manager.ts#requeuePending"

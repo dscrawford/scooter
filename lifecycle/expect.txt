@@ -1,5 +1,7 @@
-# config                  expected TLC outcome
-Fixed                     pass
-Bug1a_ModelSwitch         Conservation
-BugCrashLosesQueue        Conservation
-BugReviveWrongModel       ModelRespected
+# config                    expected TLC outcome
+Fixed                       pass
+Bug1a_ModelSwitch           NoLoss
+Bug3d_CrashLosesQueue       NoLoss
+BugReviveWrongModel         ModelRespected
+Bug1d_PromptDuringSuspend   NoLoss
+Bug3a_RepeatedText          NoLoss

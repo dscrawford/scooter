@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs every model config and checks TLC's outcome against expect.txt.
 set -euo pipefail
+export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:--Xmx1500m}"
 cd "$(dirname "$0")/.."
 status=0
 for dir in */; do

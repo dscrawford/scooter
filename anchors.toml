@@ -1,0 +1,12 @@
+# Model action -> the scooter code it stands for (chadac-me/scooter).
+# Phase 2: CI hashes each function and fails when one changes unreviewed.
+[lifecycle.ArriveSwitch]
+code = "services/agent-host/src/session/manager.ts#applyModelSwitch"
+[lifecycle.ArriveEnqueue]
+code = "services/agent-host/src/session/manager.ts#queueByThread"
+[lifecycle.Pump]
+code = "services/agent-host/src/bridge.ts#pump"
+[lifecycle.Suspend]
+code = "services/agent-host/src/bridge.ts#drainQueue"
+[lifecycle.Crash]
+code = "services/agent-host/src/bridge.ts#stop"

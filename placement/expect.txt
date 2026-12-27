@@ -1,0 +1,6 @@
+# config                    expected TLC outcome
+Fixed                       pass
+BugR1_StaleMarkSuspended    NoKillMidTurn
+BugR2_LateHostPhase         NoKillMidTurn
+BugWakeUnclaimed            NoKillMidTurn
+BugDriftBeforeResume        NoKillMidTurn

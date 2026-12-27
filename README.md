@@ -30,6 +30,7 @@ nix develop -c tlc -config lifecycle/Bug1a_ModelSwitch.cfg lifecycle/TurnQueue.t
 | Dir | Model | Status |
 |---|---|---|
 | `lifecycle/` | M1: one conversation's turn queue: prompts, model switch, suspend/revive, crash | as-built reproduces 5 bugs; fixed passes |
+| `placement/` | M2: placement row, Sandbox, one pod, router and controller | as-built reproduces 4 races; fixed passes |
 
 ### lifecycle (M1)
 
@@ -77,3 +78,39 @@ Invariants:
 
 TLC sizes its heap from the host; `scripts/check.sh` caps it with
 `JAVA_TOOL_OPTIONS` (default `-Xmx1500m`).
+
+### placement (M2)
+
+Modelled from scooter `91f24a62`: the `conversations` row (phase,
+`host_pod`, generation), the Sandbox's `operatingMode`, one agent-host pod
+(turns, idle suspend, local revive through `bridgeFor`, fire-and-forget
+`setPhase`), the router's Lookup and claim CAS, and one controller leader
+running `reconcile_once` (drift repair, detach, zombie repair, assign). The
+controller reads the Sandboxes, then the rows, then writes; each is a step.
+
+Every bug ends the same way: the row says Suspended and unhosted while the
+sandbox runs a turn, so zombie repair suspends the sandbox mid-turn.
+
+| Config | Fix turned off | Race |
+|---|---|---|
+| `BugR1_StaleMarkSuspended` | `fence_ctrl_phase` | Drift repair decides on generation G, a revive claims G+1, then the unguarded `set_phase('Suspended')` lands (R1). |
+| `BugR2_LateHostPhase` | `fence_host_phase` | A suspend's `setPhase('Suspended')` lands after the next revive's `Assigned` (R2). |
+| `BugWakeUnclaimed` | `claim_on_wake` | `bridgeFor` revives on the pod without claiming the row; the controller detaches before the late `Assigned` lands. |
+| `BugDriftBeforeResume` | `sandbox_gen` | With fenced writes, drift repair still marks a fresh claim Suspended in the gap between the claim and the sandbox resuming. |
+
+| Fix | What it changes |
+|---|---|
+| `fence_ctrl_phase` | The controller's phase writes are conditional on the generation it read; mark and release are one statement. |
+| `fence_host_phase` | agent-host's `setPhase` is conditional on the generation the pod holds. |
+| `claim_on_wake` | A local revive claims the row (CAS, generation + 1) before resuming the sandbox. |
+| `sandbox_gen` | The Sandbox records the generation that last set its mode. Drift repair needs it to match the row, and zombie repair's patch is conditional on the Sandbox being as read. |
+
+Invariant: **NoKillMidTurn**, the controller never suspends a sandbox while
+a turn runs in it.
+
+Not modelled yet: pod death, two pods, two controller leaders (R3) and the
+time-based guards. As built, drift repair on a ready host waits 300 s
+(`_DRIFT_REVIVE_GRACE_S`) and zombie repair 2 ticks (10 s); the model treats
+any delay as possible, so R1 needs a revive slower than 300 s or an unready
+host, while R2 and the local revive need only a `setPhase` delayed past
+about 10 s.

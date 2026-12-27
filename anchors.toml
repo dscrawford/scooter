@@ -14,3 +14,23 @@ code = "services/agent-host/src/bridge.ts#stop"
 code = "services/agent-host/src/session/manager.ts#suspend"
 [lifecycle.Revive]
 code = "services/agent-host/src/session/manager.ts#requeuePending"
+[placement.RouterClaim]
+code = "services/conversation-router/assignstore.go#Claim"
+[placement.PodWake]
+code = "services/agent-host/src/session/manager.ts#bridgeFor"
+[placement.PodRevive]
+code = "services/agent-host/src/session/manager.ts#revive"
+[placement.PodSuspend]
+code = "services/agent-host/src/session/manager.ts#suspend"
+[placement.Deliver]
+code = "services/agent-host/src/session/pgConversationRegistry.ts#setPhase"
+[placement.CtrlReadRows]
+code = "services/conversation-controller/conversation_controller/reconcile.py#reconcile"
+[placement.CtrlMark]
+code = "services/conversation-controller/conversation_controller/rows.py#set_phase"
+[placement.Release]
+code = "services/conversation-controller/conversation_controller/rows.py#release_assignment"
+[placement.CtrlZombieKill]
+code = "services/conversation-controller/conversation_controller/k8s.py#suspend_sandbox"
+[placement.CtrlAssign]
+code = "services/conversation-controller/conversation_controller/rows.py#set_assignment"

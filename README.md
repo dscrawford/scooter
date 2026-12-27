@@ -32,6 +32,7 @@ nix develop -c tlc -config lifecycle/Bug1a_ModelSwitch.cfg lifecycle/TurnQueue.t
 | `lifecycle/` | M1: one conversation's turn queue: prompts, model switch, suspend/revive, crash | as-built reproduces 5 bugs; fixed passes |
 | `placement/` | M2: placement row, Sandbox, one pod, router and controller | as-built reproduces 4 races; fixed passes |
 | `handover/` | M2: two pods, readiness and crashes, the append fence, two controllers | as-built reproduces 2 races; fixed passes |
+| `sandbox-share/` | M3: one sandbox shared by a root and a subagent | as-built reproduces 5 races; fixed passes |
 
 ### lifecycle (M1)
 
@@ -143,3 +144,36 @@ Fixes:
 
 With the CAS on `set_assignment` and these fences, a second controller adds
 no new failure here: every controller write is conditional on the row.
+
+### sandbox-share (M3)
+
+Modelled from scooter `91f24a62`: a root conversation R and its subagent C
+on one pod sharing one Sandbox. It covers runs and their healing first exec,
+`restartSandbox`, `stopSandbox` and its deferred suspend, `sweepIdle`
+and `suspend`, child suspend and revive, `send_to_subagent` and the
+subagent completion reaper (`index.ts` `reportCompletion`), and an
+agent-host restart. Prompts to R while R itself is suspending are left to
+the lifecycle model.
+
+| Config | Fix off | Fails | Trace |
+|---|---|---|---|
+| `Bug2b_RestartMidRun` | `sandbox_gate` | `NoKill` | `restartSandbox` checks no other run is busy, then awaits `readCr`/`livePending`/`sizePending`; C starts a run meanwhile and the forced cycle cuts it off. |
+| `BugStopMidRun` | `sandbox_gate` | `NoKill` | The same gap in `stopSandbox` (it awaits `pendingRestart` before `provisioner.suspend`). |
+| `BugSweepRevivedChild` | `sandbox_gate` | `NoKill` | The sweep sees C suspended and R idle, then awaits; a prompt revives C, which starts a run. The final re-check skips descendants, so `suspend(R)` stops the pod under C's run. |
+| `Bug4a_SendLost` | `finishing_gate` | `NoLostWork` | A prompt for C (a `send_to_subagent` acked "sent", or any other) is still in `prompt()`'s awaits, which `subagentIsBusy` can't see; the reaper publishes and `end(C)` drops it. |
+| `Bug4c_DuplicateNotice` | `notice_dedupe` | `OneNotice` | agent-host restarts between the publish and `end(C)`; `notified` is in memory, so the backstop publishes again. |
+
+Fixes:
+
+- `sandbox_gate`: a restart, stop or suspend holds the sandbox from its
+  check to its cycle. Other runs don't start meanwhile, and a subagent's
+  revive waits for its root's suspend to finish, then revives the root. The
+  sweep's final re-check includes descendants.
+- `finishing_gate`: accepted prompts count as busy from the moment they're
+  accepted, and once the reaper decides C is done, C takes no new prompts
+  (`send_to_subagent` answers not-running).
+- `notice_dedupe`: `subagent.finished` is published with a `dedupeKey`, like
+  `job.exited` already is.
+
+`OneNotice` checks at most one notice; that a notice is eventually sent is a
+liveness property, not checked here.

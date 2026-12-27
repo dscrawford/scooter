@@ -1,0 +1,7 @@
+# config                    expected TLC outcome
+Fixed                       pass
+Bug2b_RestartMidRun         NoKill
+BugStopMidRun               NoKill
+BugSweepRevivedChild        NoKill
+Bug4a_SendLost              NoLostWork
+Bug4c_DuplicateNotice       OneNotice

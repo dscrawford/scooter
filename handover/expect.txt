@@ -1,0 +1,5 @@
+# config                    expected TLC outcome
+Fixed                       pass
+LogFixed                    pass
+BugHandoverOverlap          OneTurn
+BugStaleRunAfterRegain      NoInterleave

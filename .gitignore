@@ -1,3 +1,4 @@
 states/
 *.bin
 result
+hs_err_pid*.log

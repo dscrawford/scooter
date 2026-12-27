@@ -31,6 +31,7 @@ nix develop -c tlc -config lifecycle/Bug1a_ModelSwitch.cfg lifecycle/TurnQueue.t
 |---|---|---|
 | `lifecycle/` | M1: one conversation's turn queue: prompts, model switch, suspend/revive, crash | as-built reproduces 5 bugs; fixed passes |
 | `placement/` | M2: placement row, Sandbox, one pod, router and controller | as-built reproduces 4 races; fixed passes |
+| `handover/` | M2: two pods, readiness and crashes, the append fence, two controllers | as-built reproduces 2 races; fixed passes |
 
 ### lifecycle (M1)
 
@@ -114,3 +115,31 @@ time-based guards. As built, drift repair on a ready host waits 300 s
 any delay as possible, so R1 needs a revive slower than 300 s or an unready
 host, while R2 and the local revive need only a `setPhase` delayed past
 about 10 s.
+
+### handover (M2, two pods)
+
+Modelled from scooter `91f24a62`: two agent-host pods that can go NotReady
+(SIGTERM drain, slow probe) or crash, the controller reassigning a
+conversation whose host is not ready (`reconcile.py`), each pod's ownership
+tracker (`pgOwnershipGuard.ts`, `onLost` stops the run), and the append
+fence (`eventStore.ts`: host_pod = self and the tracker's generation; a
+stale seq re-seeds and retries once). Controllers run as `Ctrls`
+replicas acting at once, the worst case of a Lease handover (R3).
+
+| Config | Fixes off | Fails | Trace |
+|---|---|---|---|
+| `BugHandoverOverlap` | `stop_before_handover` | `OneTurn` | Pod A goes NotReady mid-turn; the controller assigns B; a prompt starts a turn on B before A's `onLost` lands, so two turns share the sandbox. |
+| `BugStaleRunAfterRegain` | both | `NoInterleave` | A stale controller snapshot moves A→B→A. A's tracker reads the row once, sees itself, and never fires `onLost`. A's old run then appends after B's run: the seq retry re-seeds and the fence passes at the new generation. |
+
+Fixes:
+
+- `run_gen_fence`: a run reads its generation from the row when it starts
+  and presents that on every append, instead of the tracker's current one.
+  `LogFixed` shows the log stays per-run even while runs overlap.
+- `stop_before_handover`: the gaining pod starts no turn while another pod
+  still runs one. This is the requirement, not a mechanism: the model reads
+  the other pod's state directly. Scooter's hand-off grace only covers
+  resuming a dangling run, and is time-based.
+
+With the CAS on `set_assignment` and these fences, a second controller adds
+no new failure here: every controller write is conditional on the row.

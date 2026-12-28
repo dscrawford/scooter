@@ -33,6 +33,7 @@ nix develop -c tlc -config lifecycle/Bug1a_ModelSwitch.cfg lifecycle/TurnQueue.t
 | `placement/` | M2: placement row, Sandbox, one pod, router and controller | as-built reproduces 4 races; fixed passes |
 | `handover/` | M2: two pods, readiness and crashes, the append fence, two controllers | as-built reproduces 2 races; fixed passes |
 | `sandbox-share/` | M3: one sandbox shared by a root and a subagent | as-built reproduces 5 races; fixed passes |
+| `delivery/` | M4: notification bus, Slack webhooks, scheduler system runs | as-built reproduces 7 races; fixed passes |
 
 ### lifecycle (M1)
 
@@ -177,3 +178,55 @@ Fixes:
 
 `OneNotice` checks at most one notice; that a notice is eventually sent is a
 liveness property, not checked here.
+
+### delivery (M4)
+
+Three small specs, modelled from scooter `91f24a62`. Their configs are
+prefixed with the spec they check.
+
+**`Bus.tla`**: one conversation's notification inbox (`notify/bus.ts`,
+`pgStore.ts` `takeUndelivered`), a `wait_for_notification` waiter, delivery
+as a turn, a failing prompt, an interrupted turn and an agent-host restart.
+
+| Config | Fix off | Fails | Trace |
+|---|---|---|---|
+| `Bus_Bug7a_DeliveredBeforeTurn` | `ack_after_turn` | `NoLoss` | `takeUndelivered` sets `delivered_at`, then `deliverTurn` prompts fire-and-forget; a failed prompt or a restart before it loses the notification. The same flaw covers 7b, a restart between the take and the topic un-deliver. |
+| `Bus_Bug7c_InterruptedWait` | `requeue_on_interrupt` | `NoLoss` | The wait resolves with a notification, then the turn is interrupted before the model reads the result. |
+| `Bus_BugRedeliverTwice` | `dedupe_turn` | `NoDuplicate` | With the ack after the turn, a restart between the two delivers it again. |
+
+**`Slack.tla`**: mentions in one new Slack thread across two webhooks
+replicas, with Slack retries (`contrib/slack/.../webhooks_handler.py`,
+`scooter_webhooks_lib/store.py`).
+
+| Config | Fix off | Fails | Trace |
+|---|---|---|---|
+| `Slack_BugH1_DedupePerReplica` | `shared_dedupe` | `OnePrompt` | `_SEEN_EVENT_IDS` is per process; a retry that lands on the other replica is forwarded again. |
+| `Slack_BugH2_ConcurrentFirstMention` | `upsert_pending` | `NoLoss` | Two first mentions both find no map row; the second INSERT raises IntegrityError, and its retry is deduped. |
+| `Slack_BugH3_PendingVsFlush` | `pending_recheck` | `NoLoss` | A mention reads PENDING, then stores its message after the creator's flush has read (H3: then deleted by key) or finished; it's never sent. |
+
+**`SystemRuns.tla`**: `start_system_run` fired by several replicas.
+
+| Config | Fix off | Fails | Trace |
+|---|---|---|---|
+| `SystemRuns_BugS2_EmptyForUpdate` | `lock_task_row` | `OneLiveRun` | `SELECT ... FOR UPDATE` on no running rows locks nothing, so two fires both insert `running`. |
+
+Fixes:
+
+- `ack_after_turn`: a take is a lease; `delivered_at` is set once the turn
+  holding the notification is durable, and an expired lease returns it.
+- `dedupe_turn`: enqueueing a notification's turn is idempotent on its id.
+- `requeue_on_interrupt`: a wait result the model never read goes back to
+  the inbox.
+- `shared_dedupe`: event ids are deduped in a shared table.
+- `upsert_pending`: the PENDING row is one `INSERT ... ON CONFLICT`; the
+  loser queues its message.
+- `pending_recheck`: storing a pending message is conditional on the map
+  still being PENDING in the same statement; otherwise it's forwarded. This
+  also removes H3's delete-by-key window, since the map points at the
+  conversation before the flush starts.
+- `lock_task_row`: `start_system_run` locks the task row first (or a partial
+  unique index on running runs).
+
+Not modelled: 7d-style admit failures (dropped by design), H4's pending
+timeout, Slack's twin `app_mention`/`message` events (the same per-process
+guard as H1), and S1/S3.

@@ -6,9 +6,12 @@ cd "$(dirname "$0")/.."
 status=0
 for dir in */; do
   [ -f "$dir/expect.txt" ] || continue
-  spec=$(cd "$dir" && ls *.tla | head -1)
+  first=$(cd "$dir" && ls *.tla | head -1)
   while read -r cfg want; do
     case "$cfg" in ''|'#'*) continue ;; esac
+    # A dir with several specs prefixes each config with its spec.
+    spec=$first
+    [ -f "$dir${cfg%%_*}.tla" ] && spec="${cfg%%_*}.tla"
     meta=$(mktemp -d)
     out=$(cd "$dir" && tlc -workers "${TLC_WORKERS:-2}" -metadir "$meta" -config "$cfg.cfg" "$spec" 2>&1 || true)
     rm -rf "$meta"

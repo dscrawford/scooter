@@ -1,0 +1,11 @@
+# config                                expected TLC outcome
+Bus_Fixed                               pass
+Bus_Bug7a_DeliveredBeforeTurn           NoLoss
+Bus_Bug7c_InterruptedWait               NoLoss
+Bus_BugRedeliverTwice                   NoDuplicate
+Slack_Fixed                             pass
+Slack_BugH1_DedupePerReplica            OnePrompt
+Slack_BugH2_ConcurrentFirstMention      NoLoss
+Slack_BugH3_PendingVsFlush              NoLoss
+SystemRuns_Fixed                        pass
+SystemRuns_BugS2_EmptyForUpdate         OneLiveRun

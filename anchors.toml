@@ -34,3 +34,11 @@ code = "services/conversation-controller/conversation_controller/rows.py#release
 code = "services/conversation-controller/conversation_controller/k8s.py#suspend_sandbox"
 [placement.CtrlAssign]
 code = "services/conversation-controller/conversation_controller/rows.py#set_assignment"
+[appendfail.RunStep]
+code = "services/agent-host/src/session/manager.ts#wireEventLog"
+[appendfail.Kill]
+code = "services/agent-host/src/session/manager.ts#stopLocalRun"
+[appendfail.StopRequeue]
+code = "services/agent-host/src/session/manager.ts#recoverStoppedRun"
+[appendfail.ArriveAccept]
+code = "services/agent-host/src/session/manager.ts#acceptPrompt"

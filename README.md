@@ -34,6 +34,7 @@ nix develop -c tlc -config lifecycle/Bug1a_ModelSwitch.cfg lifecycle/TurnQueue.t
 | `handover/` | M2: two pods, readiness and crashes, the append fence, two controllers | as-built reproduces 2 races; fixed passes |
 | `sandbox-share/` | M3: one sandbox shared by a root and a subagent | as-built reproduces 5 races; fixed passes |
 | `delivery/` | M4: notification bus, Slack webhooks, scheduler system runs | as-built reproduces 7 races; fixed passes |
+| `appendfail/` | M5: a failed durable append mid-run, its recovery, prompts meanwhile, a hand-off (scooter #1581, PR #1650) | as-built reproduces #1581 and 3 races in the first fix; fixed passes |
 
 ### lifecycle (M1)
 
@@ -230,3 +231,52 @@ Fixes:
 Not modelled: 7d-style admit failures (dropped by design), H4's pending
 timeout, Slack's twin `app_mention`/`message` events (the same per-process
 guard as H1), and S1/S3.
+
+### appendfail (M5)
+
+Modelled from scooter PR #1650 on `c1f3551f`: one conversation on pod A.
+A run makes four durable appends (RUN_STARTED, the user message, output,
+RUN_FINISHED), any of which can collide (bounded by `MaxFail`) or be
+fenced once the conversation moves to pod B. A failure runs
+`killUnwritable` → `stopLocalRun` → `recoverStoppedRun`, one await per
+step: detach and drain, `cancel()`/`stop()`, `hostedElsewhere`,
+`runMarkers`, the interrupted RUN_FINISHED, and the once-only re-queue
+through `bridgeFor`. Prompts arrive meanwhile through `api.prompt`
+(`bridgeFor`, then `acceptPrompt` saves to `pendingQueue`, then the
+bridge it got), and a revive replays `pendingQueue` minus logged items.
+B takes over only once A runs no turn (the handover model's
+`stop_before_handover`); it closes buried open runs as interrupted,
+resumes the latest and replays `pendingQueue`.
+
+| Config | Fix off | Fails | Trace |
+|---|---|---|---|
+| `Bug1581_DropOnFail` | `requeue` | `NoStrand` | As on main: the user message append fails, the run is stopped, nothing re-queues it, and RUN_STARTED stays open: Assigned, `run_started_at` set, nothing running (#1581). |
+| `BugResendReplayed` | `resend_logged_only` | `NoDoubleRun` | The in-flight prompt was saved and not yet logged. The re-queue's revive replays it from `pendingQueue`, then the re-queue sends it again. A variant decides "already logged" at re-queue time: a revive by another prompt during `cancel()` logs and runs it first. |
+| `BugCloseLiveRun` | `close_own_run` | `LiveRunOpen` | During `cancel()` a new prompt revives the conversation and starts run r2. The recovery closes `danglingRunInfo`'s latest open run, which is r2, live. |
+| `BugSkipSavedPrompt` | `replay_pending` | `NoStrand` | A prompt got the old bridge from `bridgeFor` and is saved after the failure detached it. Nothing was held, so the recovery returns; the prompt waits in `pendingQueue` until another message. |
+
+Fixes:
+
+- `requeue`: drain the stopped bridge's prompts, close the run, re-queue
+  once (`appendRequeued`), and leave it all to the new owner if the
+  conversation moved.
+- `resend_logged_only`: at drain time, split the held prompts. Saved ones
+  are left to revive's replay; only those the log already has (which the
+  replay's dedupe skips) are re-sent.
+- `close_own_run`: close the run that failed, by its run id, wherever it
+  sits in the log, never the latest open run.
+- `replay_pending`: with nothing held, still revive when `pendingQueue`
+  has items.
+
+Invariants: **NoDoubleRun**, **LiveRunOpen** (a run A executes stays open
+in the log), **NoLoss** (every accepted prompt has run, waits somewhere, is
+in an open run, or was visibly closed as interrupted), **NoStrand** and
+**NoIdleWait** (with nothing in motion, no open run or saved prompt waits
+behind a missing or idle bridge). Both exempt the case where the
+once-only guard has already been used: those prompts wait in `pendingQueue`
+for the next message, by design.
+
+Out of scope: a prompt saved into a bridge detached by a stop that had
+already finished (`stale`) is lifecycle's Bug1d. A failure during a running
+stop restarts it with the union of both runs, standing in for the second
+`stopLocalRun`.

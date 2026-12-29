@@ -1,0 +1,6 @@
+# config                    expected TLC outcome
+Fixed                       pass
+Bug1581_DropOnFail          NoStrand
+BugResendReplayed           NoDoubleRun
+BugCloseLiveRun             LiveRunOpen
+BugSkipSavedPrompt          NoStrand

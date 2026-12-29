@@ -46,14 +46,15 @@ const withResources = (resources: Obj): Obj => ({
 
 const provisioner = (kc: never, extra: Obj = {}) =>
   createK8sProvisioner({
-    namespace: "agent-sandbox",
-    sandboxImage: "img",
+    namespace: "scooter",
+    workspaceImage: "img",
     kubeConfig: kc,
     sizePresetsJson: JSON.stringify({
       small: { cpu: "1", memory: "2Gi" },
       gpu1: { cpu: "4", memory: "16Gi", gpu: 1, hint: "local inference" },
-      burst: { cpu: "4", cpuRequest: "500m", memory: "8Gi" },
-      inverted: { cpu: "1", cpuRequest: "2", memory: "2Gi" },
+      burst: { cpu: "4", memory: "8Gi", requests: { cpu: "500m", memory: "2Gi" } },
+      cpuOver: { cpu: "1", memory: "2Gi", requests: { cpu: "1500m" } },
+      memOver: { cpu: "1", memory: "1Gi", requests: { memory: "1025Mi" } },
     }),
     defaultSizeName: "small",
     ...extra,
@@ -110,18 +111,19 @@ describe("k8sProvisioner size — the CR is the store", () => {
     expect(r.limits["nvidia.com/gpu"]).toBe("1");
   });
 
-  it("renders a cpuRequest preset Burstable: cpu request below its limit, memory still equal", async () => {
+  it("renders a preset's lowered requests below its limits (Burstable)", async () => {
     const { kc, patches } = fakeKc({ cr: withResources({}) });
     await provisioner(kc).setSize("abc", { size: "burst" });
     expect(patches[0].body.spec.podTemplate.spec.containers[0].resources).toEqual({
-      requests: { cpu: "500m", memory: "8Gi" },
+      requests: { cpu: "500m", memory: "2Gi" },
       limits: { cpu: "4", memory: "8Gi" },
     });
   });
 
-  it("rejects a preset whose cpuRequest is above its cpu limit, writing nothing", async () => {
+  it("rejects a preset requesting more than its limit, comparing across units, writing nothing", async () => {
     const { kc, patches } = fakeKc({ cr: withResources({}) });
-    await expect(provisioner(kc).setSize("abc", { size: "inverted" })).rejects.toThrow(/cpuRequest "2" is above cpu "1"/);
+    await expect(provisioner(kc).setSize("abc", { size: "cpuOver" })).rejects.toThrow(/requests.cpu "1500m" is above cpu "1"/);
+    await expect(provisioner(kc).setSize("abc", { size: "memOver" })).rejects.toThrow(/requests.memory "1025Mi" is above memory "1Gi"/);
     expect(patches).toHaveLength(0);
   });
 
@@ -157,14 +159,14 @@ describe("k8sProvisioner size — the CR is the store", () => {
     expect(creates.some((c) => c.body?.metadata?.name === "sandbox-abc")).toBe(true);
   });
 
-  it("gives the sandbox its own services origin only when sandbox origins are configured", async () => {
+  it("gives the workspace its own services origin only when workspace origins are configured", async () => {
     const envOf = async (extra: Obj, thread: string) => {
       const { kc, creates } = fakeKc({ cr: null });
       await provisioner(kc, extra).setSize("abc", { size: "small" }, thread);
       const sandbox = creates.find((c) => c.plural === "sandboxes")!;
       return Object.fromEntries(sandbox.body.spec.podTemplate.spec.containers[0].env.map((e: Obj) => [e.name, e.value]));
     };
-    const origins = { sandboxOrigins: { domain: "scooter.example.com", scheme: "https" } };
+    const origins = { workspaceOrigins: { domain: "scooter.example.com", scheme: "https" } };
     const id = "5a515e73-860b-49ba-bc3f-6ff8d5fda5ff";
     expect((await envOf(origins, id)).SCOOTER_SERVICES_ORIGIN).toBe("https://5a515e73.scooter.example.com");
     expect((await envOf({}, id)).SCOOTER_SERVICES_ORIGIN).toBeUndefined();
@@ -181,7 +183,7 @@ describe("k8sProvisioner size — the CR is the store", () => {
 
   it("reports NO presets (rather than throwing) when the deployment configures none", () => {
     const { kc } = fakeKc({});
-    const p = createK8sProvisioner({ namespace: "agent-sandbox", sandboxImage: "img", kubeConfig: kc });
+    const p = createK8sProvisioner({ namespace: "scooter", workspaceImage: "img", kubeConfig: kc });
     expect(p.getSizes()).toEqual({ sizes: {}, default: null });
   });
 });

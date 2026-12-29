@@ -17,6 +17,7 @@ WARM_PVC_PREFIX = "warm-store-"
 LBL_RELEASE = "scooter.io/release"            # "requested" on a suspended sandbox's overlay PVC
 LBL_WARM_SEED = "scooter.io/warm-seed"        # on a warm PVC
 LBL_MARKER_PVC = "scooter.io/marker-pvc"      # on a marker-check Job: the PVC it reads
+ANN_MARKER_VERSION = "scooter.io/marker-pvc-version"  # on a marker-check Job: the PVC version it judges
 
 MarkerStatus = Literal["running", "clean", "dirty", "unknown"]
 JobStatus = Literal["running", "succeeded", "failed"]
@@ -33,6 +34,7 @@ class Pvc:
     labels: dict[str, str] = field(default_factory=dict)
     terminating: bool = False
     created_at: float = 0.0
+    resource_version: str = ""
 
 
 @dataclass(frozen=True)
@@ -58,7 +60,7 @@ class World:
     sandboxes: dict[str, Sandbox]
     mounted: set[str]                      # PVC names a live pod mounts
     warm_jobs: dict[str, WarmJob]          # by the PVC they warm
-    markers: dict[str, MarkerStatus]       # by the PVC they read
+    markers: dict[tuple[str, str], MarkerStatus]  # by (PVC, the PVC version they judge)
 
 
 @dataclass(frozen=True)
@@ -118,11 +120,13 @@ class DropRelease:
     """A suspended sandbox's PVC with no pool PV behind it: delete it."""
     pvc: str
     reason: str
+    version: str
 
 
 @dataclass(frozen=True)
 class StartMarkerCheck:
     pvc: str
+    version: str
 
 
 @dataclass(frozen=True)
@@ -138,6 +142,7 @@ class FinishRelease:
     pv: str
     clean: bool
     reason: str
+    version: str
 
 
 @dataclass(frozen=True)
@@ -153,8 +158,8 @@ Action = (
 )
 
 
-def sandbox_of(pvc: str) -> str | None:
-    """The sandbox an overlay PVC belongs to, or None for any other PVC."""
+def workspace_of(pvc: str) -> str | None:
+    """The workspace an overlay PVC belongs to, or None for any other PVC."""
     return pvc[len(OVERLAY_PREFIX):] if pvc.startswith(OVERLAY_PREFIX) else None
 
 
@@ -209,7 +214,7 @@ def _pv_action(pv: PoolPv, world: World, cfg: UpkeepConfig, now: float) -> Actio
         return None
 
     if pv.phase == "Bound" and pv.claim_ref:
-        sandbox = sandbox_of(pv.claim_ref)
+        sandbox = workspace_of(pv.claim_ref)
         pvc = world.pvcs.get(pv.claim_ref)
         if sandbox is not None:
             sb = world.sandboxes.get(sandbox)
@@ -249,7 +254,7 @@ def _stale_reservation(pv: PoolPv, world: World, cfg: UpkeepConfig, now: float) 
     pvc = world.pvcs.get(pv.claim_ref or "")
     if pvc is None or (pvc.volume_name and pvc.volume_name != pv.name):
         return True
-    sandbox = sandbox_of(pvc.name)
+    sandbox = workspace_of(pvc.name)
     sb = world.sandboxes.get(sandbox) if sandbox else None
     return sb is None or sb.suspended
 
@@ -261,31 +266,33 @@ def _release_action(
     pv_by_name: dict[str, PoolPv],
     attempts: dict[str, int],
 ) -> Action | None:
-    sandbox = sandbox_of(pvc.name)
+    sandbox = workspace_of(pvc.name)
     sb = world.sandboxes.get(sandbox) if sandbox else None
     if sb is not None and not sb.suspended:
         return Unrelease(pvc.name)
     # Wait so the marker read sees the final upper.
     if pvc.name in world.mounted:
         return None
+    v = pvc.resource_version
     if not pvc.volume_name:
-        return DropRelease(pvc.name, "release-unbound")
+        return DropRelease(pvc.name, "release-unbound", v)
     pv = pv_by_name.get(pvc.volume_name)
     if pv is None or pvc.storage_class != cfg.pool_class:
-        return DropRelease(pvc.name, "release-legacy")
+        return DropRelease(pvc.name, "release-legacy", v)
 
-    status = world.markers.get(pvc.name)
+    # Any label write bumps v, so older checks never count.
+    status = world.markers.get((pvc.name, v))
     if status == "running":
         return None
     if status == "clean":
-        return FinishRelease(pvc.name, pv.name, True, "clean")
+        return FinishRelease(pvc.name, pv.name, True, "clean", v)
     if status == "dirty":
-        return FinishRelease(pvc.name, pv.name, False, "unclean-shutdown")
+        return FinishRelease(pvc.name, pv.name, False, "unclean-shutdown", v)
     if status == "unknown":
         return MarkerUnknown(pvc.name)
     if attempts.get(pvc.name, 0) >= cfg.marker_retries:
-        return FinishRelease(pvc.name, pv.name, False, "marker-unreadable")
-    return StartMarkerCheck(pvc.name)
+        return FinishRelease(pvc.name, pv.name, False, "marker-unreadable", v)
+    return StartMarkerCheck(pvc.name, v)
 
 
 def _is_current_warm(pvc: Pvc, cfg: UpkeepConfig) -> bool:

@@ -40,6 +40,7 @@ function setup(owned = ["c1"], recordAuthors?: (id: string, authors: unknown[]) 
     deliverTurn: async (id, text, source) => {
       turns.push({ id, text, source });
       bus.messageArrived(id);
+      return true;
     },
     ownedConversations: () => owned,
     recordAuthors,
@@ -142,7 +143,7 @@ describe("notification bus", () => {
 
   it("fires a deadline once when two replicas pump together", async () => {
     const { store, bus, turns, subscribe, advance } = setup();
-    const other = createNotificationBus({ store, now: () => 6_000, deliverTurn: async () => {}, ownedConversations: () => ["c1"] });
+    const other = createNotificationBus({ store, now: () => 6_000, deliverTurn: async () => true, ownedConversations: () => ["c1"] });
     const s = await subscribe({ delivery: "inbox" });
     await store.setDeadline("c1", s.id, 2_000);
     advance(5_000);
@@ -170,6 +171,20 @@ describe("notification bus", () => {
     expect(turns).toHaveLength(1);
     const [s] = await store.listSubscriptions("c1", 0);
     expect(s).toMatchObject({ topic: "github.*", resource: ci.resource, createdBy: "implicit", delivery: "wake" });
+  });
+
+  it("closes answered cards before the turn that reports them", async () => {
+    const store = createMemoryNotificationStore();
+    const order: string[] = [];
+    const bus = createNotificationBus({
+      store,
+      deliverTurn: async () => (order.push("turn"), true),
+      ownedConversations: () => ["c1"],
+      settleCards: async (id, notes) => void order.push(`settle ${id} ${notes.map((n) => n.data.requestId).join()}`),
+    });
+    await bus.publish({ topic: "broker.approval.answered", source: "broker", resource: "broker:c1", conversationId: "c1", linked: ["c1"], title: "Approved.", body: "", data: { requestId: "r1" } });
+    await bus.pump();
+    expect(order).toEqual(["settle c1 r1", "turn"]);
   });
 
   it("doesn't re-create a muted implicit subscription", async () => {

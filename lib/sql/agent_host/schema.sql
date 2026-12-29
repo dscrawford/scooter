@@ -82,8 +82,9 @@ CREATE TABLE "conversations" (
   -- route time. A stale name fails closed; a stale IP succeeds against the wrong pod.
   "host_pod"         text NULL,
   -- Fence epoch, bumped by the assigner on every (re)assignment. NOT NULL DEFAULT 0 is
-  -- load-bearing: the claim is `WHERE $gen > host_generation`, and `$gen > NULL` is NULL,
-  -- so a nullable column would make every claim fail and nothing could ever be assigned.
+  -- load-bearing: the router claims `WHERE host_generation = $seen`, and `NULL = $seen` is
+  -- NULL, so a nullable column would make every claim fail and nothing could be assigned.
+  -- Phase writes match their decision epoch, never a newer claim.
   "host_generation"  bigint NOT NULL DEFAULT 0,
   -- Pending | Assigned | Suspended. (The CR also declared Orphaned, never written.)
   "phase"            text NULL,
@@ -409,7 +410,8 @@ CREATE TABLE "conversation_notifications" (
   "delivery"        text   NOT NULL CHECK ("delivery" IN ('wake', 'inbox')),
   "dedupe_key"      text   NULL,
   "created_at"      bigint NOT NULL, -- epoch ms
-  "delivered_at"    bigint NULL,     -- handed to the agent
+  "claimed_until"   bigint NULL,     -- lease while a delivery is in flight
+  "delivered_at"    bigint NULL,     -- a durable turn or a finished wait carried it
   "seen_at"         bigint NULL,     -- read through list_notifications
   PRIMARY KEY ("id")
 );
@@ -417,3 +419,14 @@ CREATE TABLE "conversation_notifications" (
 CREATE UNIQUE INDEX "conversation_notifications_dedupe" ON "conversation_notifications" ("conversation_id", "dedupe_key");
 CREATE INDEX "conversation_notifications_undelivered" ON "conversation_notifications" ("conversation_id", "id") WHERE "delivered_at" IS NULL;
 CREATE INDEX "conversation_notifications_by_conv" ON "conversation_notifications" ("conversation_id", "id" DESC);
+
+-- Extra ACP agents' per-owner home files; `version` is for compare-and-set.
+CREATE TABLE "agent_memory_files" (
+  "owner"      text NOT NULL,
+  "agent"      text NOT NULL,
+  "path"       text NOT NULL,
+  "content"    text NOT NULL,
+  "version"    bigint NOT NULL,
+  "updated_at" bigint NOT NULL,
+  PRIMARY KEY ("owner", "agent", "path")
+);

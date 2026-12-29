@@ -19,8 +19,10 @@ import type { AcpClient } from "../../src/acp/client.js";
 import { isOwnRun } from "../../src/session/danglingRun.js";
 import { createFakeAcpAgent } from "../fakes/fakeAcpAgent.js";
 import { createFakeSandboxApi } from "../fakes/fakeSandboxApi.js";
-import { createSandboxExecBackend } from "../../src/exec/sandboxExec.js";
+import { createWorkspaceExecBackend } from "../../src/exec/workspaceExec.js";
 import { acpClientFromTransport } from "../fakes/acpClientFromTransport.js";
+
+const config = { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } };
 
 const collect = (bridge: ReturnType<typeof createSessionBridge>) => {
   const events: AguiEvent[] = [];
@@ -45,9 +47,9 @@ describe("ACP -> AG-UI bridge", () => {
         { emit: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hi" } } },
         { finish: { stopReason: "end_turn" } },
       ]);
-      const exec = createSandboxExecBackend(createFakeSandboxApi());
+      const exec = createWorkspaceExecBackend(createFakeSandboxApi());
       const bridge = createSessionBridge({
-        config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+        config,
         exec,
         acpClient: acpClientFromTransport(agent.transport, exec),
       });
@@ -75,9 +77,9 @@ describe("ACP -> AG-UI bridge", () => {
     const tick = () => new Promise((r) => setTimeout(r, 5));
     const agent = createFakeAcpAgent();
     agent.gate(); // hold the run so we can interleave terminal/create + the handoff
-    const exec = createSandboxExecBackend(createFakeSandboxApi());
+    const exec = createWorkspaceExecBackend(createFakeSandboxApi());
     const bridge = createSessionBridge({
-      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      config,
       exec,
       acpClient: acpClientFromTransport(agent.transport, exec),
     });
@@ -111,9 +113,9 @@ describe("ACP -> AG-UI bridge", () => {
       { finish: { stopReason: "end_turn" } },
     ]);
 
-    const exec = createSandboxExecBackend(createFakeSandboxApi());
+    const exec = createWorkspaceExecBackend(createFakeSandboxApi());
     const bridge = createSessionBridge({
-      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      config,
       exec,
       acpClient: acpClientFromTransport(agent.transport, exec),
     });
@@ -168,9 +170,9 @@ describe("ACP -> AG-UI bridge", () => {
       { finish: { stopReason: "end_turn" } },
     ]);
 
-    const exec = createSandboxExecBackend(createFakeSandboxApi());
+    const exec = createWorkspaceExecBackend(createFakeSandboxApi());
     const bridge = createSessionBridge({
-      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      config,
       exec,
       acpClient: acpClientFromTransport(agent.transport, exec),
     });
@@ -215,9 +217,9 @@ describe("ACP -> AG-UI bridge", () => {
   it("raiseInterrupt surfaces an external interrupt and fires onAnswer on the pick", async () => {
     const agent = createFakeAcpAgent();
     agent.setScript([{ finish: { stopReason: "end_turn" } }]);
-    const exec = createSandboxExecBackend(createFakeSandboxApi());
+    const exec = createWorkspaceExecBackend(createFakeSandboxApi());
     const bridge = createSessionBridge({
-      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      config,
       exec,
       acpClient: acpClientFromTransport(agent.transport, exec),
     });
@@ -251,9 +253,9 @@ describe("ACP -> AG-UI bridge", () => {
 
   it("an external interrupt's onAnswer gets the card's result, but not on a cancel", async () => {
     const agent = createFakeAcpAgent();
-    const exec = createSandboxExecBackend(createFakeSandboxApi());
+    const exec = createWorkspaceExecBackend(createFakeSandboxApi());
     const bridge = createSessionBridge({
-      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      config,
       exec,
       acpClient: acpClientFromTransport(agent.transport, exec),
     });
@@ -271,9 +273,9 @@ describe("ACP -> AG-UI bridge", () => {
   it("withdrawInterrupt settles an external interrupt without firing onAnswer", async () => {
     const agent = createFakeAcpAgent();
     agent.setScript([{ finish: { stopReason: "end_turn" } }]);
-    const exec = createSandboxExecBackend(createFakeSandboxApi());
+    const exec = createWorkspaceExecBackend(createFakeSandboxApi());
     const bridge = createSessionBridge({
-      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      config,
       exec,
       acpClient: acpClientFromTransport(agent.transport, exec),
     });
@@ -299,9 +301,9 @@ describe("ACP -> AG-UI bridge", () => {
   it("raiseInterrupt merges extra metadata (e.g. aws:true) alongside options", async () => {
     const agent = createFakeAcpAgent();
     agent.setScript([{ finish: { stopReason: "end_turn" } }]);
-    const exec = createSandboxExecBackend(createFakeSandboxApi());
+    const exec = createWorkspaceExecBackend(createFakeSandboxApi());
     const bridge = createSessionBridge({
-      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      config,
       exec,
       acpClient: acpClientFromTransport(agent.transport, exec),
     });
@@ -337,9 +339,9 @@ describe("ACP -> AG-UI bridge", () => {
       },
       { finish: { stopReason: "end_turn" } },
     ]);
-    const exec = createSandboxExecBackend(createFakeSandboxApi());
+    const exec = createWorkspaceExecBackend(createFakeSandboxApi());
     const bridge = createSessionBridge({
-      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      config,
       exec,
       acpClient: acpClientFromTransport(agent.transport, exec),
     });
@@ -370,9 +372,9 @@ describe("ACP -> AG-UI bridge", () => {
       { finish: { stopReason: "end_turn" } },
     ]);
 
-    const exec = createSandboxExecBackend(createFakeSandboxApi());
+    const exec = createWorkspaceExecBackend(createFakeSandboxApi());
     const bridge = createSessionBridge({
-      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      config,
       exec,
       acpClient: acpClientFromTransport(agent.transport, exec),
     });
@@ -403,9 +405,9 @@ describe("ACP -> AG-UI bridge", () => {
       { finish: { stopReason: "end_turn" } },
     ]);
 
-    const exec = createSandboxExecBackend(createFakeSandboxApi());
+    const exec = createWorkspaceExecBackend(createFakeSandboxApi());
     const bridge = createSessionBridge({
-      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      config,
       exec,
       acpClient: acpClientFromTransport(agent.transport, exec),
     });
@@ -425,9 +427,9 @@ describe("ACP -> AG-UI bridge", () => {
 
   it("strips a later turn's <title> marker and reports it as a rename", async () => {
     const agent = createFakeAcpAgent();
-    const exec = createSandboxExecBackend(createFakeSandboxApi());
+    const exec = createWorkspaceExecBackend(createFakeSandboxApi());
     const bridge = createSessionBridge({
-      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      config,
       exec,
       acpClient: acpClientFromTransport(agent.transport, exec),
     });
@@ -442,13 +444,13 @@ describe("ACP -> AG-UI bridge", () => {
     ]);
     await bridge.prompt({ threadId: "t1", text: "reduce the defaults" });
     agent.setScript([
-      { emit: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "<title>Shrink sandbox defaults</title>" } } },
+      { emit: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "<title>Shrink workspace defaults</title>" } } },
       { emit: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done." } } },
       { finish: { stopReason: "end_turn" } },
     ]);
     await bridge.prompt({ threadId: "t1", text: "it's server-config specific" });
 
-    expect(titles).toEqual([["Reduce CPU requests", false], ["Shrink sandbox defaults", true]]);
+    expect(titles).toEqual([["Reduce CPU requests", false], ["Shrink workspace defaults", true]]);
     const shown = broadcast
       .filter((e): e is { type: "TEXT_MESSAGE_CONTENT"; messageId: string; delta: string } => e.type === "TEXT_MESSAGE_CONTENT")
       .map((e) => e.delta)
@@ -464,9 +466,9 @@ describe("ACP -> AG-UI bridge", () => {
       { finish: { stopReason: "end_turn" } },
     ]);
 
-    const bExec = createSandboxExecBackend(createFakeSandboxApi());
+    const bExec = createWorkspaceExecBackend(createFakeSandboxApi());
     const bridge = createSessionBridge({
-      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      config,
       exec: bExec,
       acpClient: acpClientFromTransport(agent.transport, bExec),
     });
@@ -492,9 +494,9 @@ describe("ACP -> AG-UI bridge", () => {
       { finish: { stopReason: "end_turn" } },
     ]);
 
-    const bExec = createSandboxExecBackend(createFakeSandboxApi());
+    const bExec = createWorkspaceExecBackend(createFakeSandboxApi());
     const bridge = createSessionBridge({
-      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      config,
       exec: bExec,
       acpClient: acpClientFromTransport(agent.transport, bExec),
     });
@@ -519,9 +521,9 @@ describe("ACP -> AG-UI bridge", () => {
       { emit: { sessionUpdate: "tool_call_update", toolCallId: "tc9", status: "completed", content: "hi", rawInput: { command: "echo hi" } } },
       { finish: { stopReason: "end_turn" } },
     ]);
-    const bExec = createSandboxExecBackend(createFakeSandboxApi());
+    const bExec = createWorkspaceExecBackend(createFakeSandboxApi());
     const bridge = createSessionBridge({
-      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      config,
       exec: bExec,
       acpClient: acpClientFromTransport(agent.transport, bExec),
     });
@@ -552,9 +554,9 @@ describe("ACP -> AG-UI bridge", () => {
       { emit: { sessionUpdate: "tool_call_update", toolCallId: "sh1", status: "completed" } }, // the real finish (command done)
       { finish: { stopReason: "end_turn" } },
     ]);
-    const bExec = createSandboxExecBackend(createFakeSandboxApi());
+    const bExec = createWorkspaceExecBackend(createFakeSandboxApi());
     const bridge = createSessionBridge({
-      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      config,
       exec: bExec,
       acpClient: acpClientFromTransport(agent.transport, bExec),
     });
@@ -576,9 +578,9 @@ describe("ACP -> AG-UI bridge", () => {
       { emit: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking..." } } },
       { finish: { stopReason: "end_turn" } },
     ]);
-    const bExec = createSandboxExecBackend(createFakeSandboxApi());
+    const bExec = createWorkspaceExecBackend(createFakeSandboxApi());
     const bridge = createSessionBridge({
-      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      config,
       exec: bExec,
       acpClient: acpClientFromTransport(agent.transport, bExec),
     });
@@ -591,9 +593,9 @@ describe("ACP -> AG-UI bridge", () => {
   it("emits RUN_ERROR when the agent errors", async () => {
     const agent = createFakeAcpAgent();
     agent.setScript([{ finish: { stopReason: "error" } }]);
-    const bExec = createSandboxExecBackend(createFakeSandboxApi());
+    const bExec = createWorkspaceExecBackend(createFakeSandboxApi());
     const bridge = createSessionBridge({
-      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      config,
       exec: bExec,
       acpClient: acpClientFromTransport(agent.transport, bExec),
     });
@@ -610,9 +612,9 @@ describe("ACP -> AG-UI bridge", () => {
       { emit: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "reply" } } },
       { finish: { stopReason: "end_turn" } },
     ]);
-    const exec = createSandboxExecBackend(createFakeSandboxApi());
+    const exec = createWorkspaceExecBackend(createFakeSandboxApi());
     const bridge = createSessionBridge({
-      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      config,
       exec,
       acpClient: acpClientFromTransport(agent.transport, exec),
     });
@@ -679,9 +681,9 @@ describe("revive history reinjection", () => {
 
   const makeBridge = (loadHistory?: () => Promise<AguiEvent[]>) => {
     const { client, prompts } = recordingClient();
-    const exec = createSandboxExecBackend(createFakeSandboxApi());
+    const exec = createWorkspaceExecBackend(createFakeSandboxApi());
     const bridge = createSessionBridge({
-      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      config,
       exec,
       acpClient: client,
       loadHistory,
@@ -720,9 +722,9 @@ describe("revive history reinjection", () => {
 
   it("persists the RAW user message (not the history-prefixed prompt) so it can't fold into itself", async () => {
     const { client } = recordingClient();
-    const exec = createSandboxExecBackend(createFakeSandboxApi());
+    const exec = createWorkspaceExecBackend(createFakeSandboxApi());
     const bridge = createSessionBridge({
-      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      config,
       exec,
       acpClient: client,
       loadHistory: async () => priorLog,
@@ -765,9 +767,9 @@ describe("system messages (platform-injected, non-human)", () => {
 
   const makeBridge = () => {
     const { client, prompts } = recordingClient();
-    const exec = createSandboxExecBackend(createFakeSandboxApi());
+    const exec = createWorkspaceExecBackend(createFakeSandboxApi());
     const bridge = createSessionBridge({
-      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      config,
       exec,
       acpClient: client,
     });
@@ -854,13 +856,14 @@ describe("system messages (platform-injected, non-human)", () => {
 });
 
 describe("bridge run queue + cancel", () => {
-  const mkBridge = (agent: ReturnType<typeof createFakeAcpAgent>, priorityInterruptMs?: number) => {
-    const exec = createSandboxExecBackend(createFakeSandboxApi());
+  const mkBridge = (agent: ReturnType<typeof createFakeAcpAgent>, priorityInterruptMs?: number, model?: string) => {
+    const exec = createWorkspaceExecBackend(createFakeSandboxApi());
     return createSessionBridge({
-      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      config,
       exec,
       acpClient: acpClientFromTransport(agent.transport, exec),
       priorityInterruptMs,
+      model,
     });
   };
   const tick = () => new Promise((r) => setTimeout(r, 5));
@@ -1073,6 +1076,29 @@ describe("bridge run queue + cancel", () => {
     expect(events.filter((e) => e.type === "RUN_STARTED").length).toBe(3);
   });
 
+  it("never batches prompts that ask for different models", async () => {
+    const agent = createFakeAcpAgent();
+    agent.setScript([{ finish: { stopReason: "end_turn" } }]);
+    agent.gate();
+    const bridge = mkBridge(agent, undefined, "opus");
+    const events = collect(bridge);
+    const wanted: string[] = [];
+    bridge.onModelWanted?.((m) => wanted.push(m));
+
+    await bridge.start();
+    void bridge.prompt({ threadId: "t1", text: "first (running)", model: "opus" });
+    await tick();
+    void bridge.prompt({ threadId: "t1", text: "for opus", model: "opus" });
+    void bridge.prompt({ threadId: "t1", text: "for sonnet", model: "sonnet" });
+    await tick();
+
+    agent.releaseGate();
+    await vi.waitFor(() => expect(wanted).toEqual(["sonnet"]));
+    // Two runs on opus; the sonnet prompt waits for a relaunch.
+    expect(events.filter((e) => e.type === "RUN_STARTED").length).toBe(2);
+    expect(bridge.queueState().queued).toBe(1);
+  });
+
   it("cancel() ends the running turn as RUN_FINISHED{cancelled} and kills the active tool call", async () => {
     const agent = createFakeAcpAgent();
     agent.setScript([{ finish: { stopReason: "end_turn" } }]);
@@ -1238,9 +1264,9 @@ describe("bridge run queue + cancel", () => {
     // Hold the first run in setup (before its send) on the history load.
     let releaseHistory!: () => void;
     const historyLoaded = new Promise<void>((r) => (releaseHistory = r));
-    const exec = createSandboxExecBackend(createFakeSandboxApi());
+    const exec = createWorkspaceExecBackend(createFakeSandboxApi());
     const bridge = createSessionBridge({
-      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      config,
       exec,
       acpClient: acpClientFromTransport(agent.transport, exec),
       loadHistory: async () => {
@@ -1414,10 +1440,10 @@ describe("bridge dead-on-arrival watchdog (firstActivityTimeoutMs)", () => {
     stderr?: string[],
     retry?: { deathRetryMax: number; deathRetryBaseMs: number },
   ) => {
-    const exec = createSandboxExecBackend(createFakeSandboxApi());
+    const exec = createWorkspaceExecBackend(createFakeSandboxApi());
     const client = acpClientFromTransport(agent.transport, exec);
     return createSessionBridge({
-      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      config,
       exec,
       acpClient: stderr ? { ...client, recentDiagnostics: () => stderr } : client,
       firstActivityTimeoutMs,
@@ -1619,9 +1645,9 @@ describe("bridge dead-on-arrival watchdog (firstActivityTimeoutMs)", () => {
 
 describe("bridge liveness watchdog (livenessProbeMs)", () => {
   const mkBridge = (agent: ReturnType<typeof createFakeAcpAgent>, livenessProbeMs: number) => {
-    const exec = createSandboxExecBackend(createFakeSandboxApi());
+    const exec = createWorkspaceExecBackend(createFakeSandboxApi());
     return createSessionBridge({
-      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      config,
       exec,
       acpClient: acpClientFromTransport(agent.transport, exec),
       // The DOA watchdog is off so only the liveness probe can fire.
@@ -1754,9 +1780,9 @@ describe("bridge liveness watchdog (livenessProbeMs)", () => {
 
 describe("bridge auto-retry on transient agent death (exponential backoff)", () => {
   const mkBridge = (agent: ReturnType<typeof createFakeAcpAgent>, opts: { livenessProbeMs?: number; deathRetryMax?: number } = {}) => {
-    const exec = createSandboxExecBackend(createFakeSandboxApi());
+    const exec = createWorkspaceExecBackend(createFakeSandboxApi());
     return createSessionBridge({
-      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      config,
       exec,
       acpClient: acpClientFromTransport(agent.transport, exec),
       firstActivityTimeoutMs: 0,
@@ -1913,7 +1939,7 @@ describe("clarifyRunError (context-overflow → clear message)", () => {
  */
 describe("a wedged run recreates the agent session", () => {
   const mk = (agent: ReturnType<typeof createFakeAcpAgent>, over: Record<string, unknown> = {}) => {
-    const exec = createSandboxExecBackend(createFakeSandboxApi());
+    const exec = createWorkspaceExecBackend(createFakeSandboxApi());
     let made = 0;
     const bridge = createSessionBridge({
       config: { cwd: "/w", skillsDir: "/s", agent: { command: "f", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
@@ -1968,9 +1994,9 @@ describe("a wedged run recreates the agent session", () => {
 
 describe("RUN_STARTED origin stamp", () => {
   const mkBridge = (agent: ReturnType<typeof createFakeAcpAgent>, deps: Record<string, unknown>) => {
-    const exec = createSandboxExecBackend(createFakeSandboxApi());
+    const exec = createWorkspaceExecBackend(createFakeSandboxApi());
     return createSessionBridge({
-      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      config,
       exec,
       acpClient: acpClientFromTransport(agent.transport, exec),
       ...deps,
@@ -2032,9 +2058,9 @@ describe("RUN_STARTED origin stamp", () => {
 
 describe("bridge auto-resume after a lost agent container", () => {
   const mkBridge = (agent: ReturnType<typeof createFakeAcpAgent>) => {
-    const exec = createSandboxExecBackend(createFakeSandboxApi());
+    const exec = createWorkspaceExecBackend(createFakeSandboxApi());
     return createSessionBridge({
-      config: { cwd: "/workspace", skillsDir: "/skills", agent: { command: "fake", args: [], env: {} }, sandbox: { name: "s", namespace: "ns" } },
+      config,
       exec,
       acpClient: acpClientFromTransport(agent.transport, exec),
       firstActivityTimeoutMs: 0,
@@ -2143,5 +2169,42 @@ describe("bridge auto-resume after a lost agent container", () => {
     expect(events.filter((e) => e.type === "RUN_STARTED").length).toBe(2);
     expect(events.at(-1)?.type).toBe("RUN_FINISHED");
     await bridge.stop();
+  });
+});
+
+describe("the bridge's run gate", () => {
+  it("keeps a prompt queued, so it counts as busy, until the gate opens", async () => {
+    const prompts: unknown[] = [];
+    const agent: AcpClient = {
+      initialize: async () => ({ protocolVersion: 1 }),
+      newSession: async () => ({ sessionId: "acp-1" }),
+      prompt: async (p) => (prompts.push(p), { stopReason: "end_turn" }),
+      cancel: async () => {},
+      killActiveTerminals: async () => {},
+      isAlive: () => true,
+      onSessionUpdate: () => () => {},
+      onTerminalCreated: () => () => {},
+      onPermissionRequest: () => {},
+      close: async () => {},
+    };
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    const bridge = createSessionBridge({
+      config,
+      exec: createWorkspaceExecBackend(createFakeSandboxApi()),
+      acpClient: agent,
+      firstActivityTimeoutMs: 0,
+      livenessProbeMs: 0,
+      runGate: () => gate,
+    });
+    await bridge.start();
+    const run = bridge.prompt({ threadId: "t", text: "hi" });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(bridge.queueState()).toMatchObject({ running: false, queued: 1 });
+    expect(prompts).toEqual([]);
+
+    open();
+    await run;
+    expect(prompts).toHaveLength(1);
   });
 });

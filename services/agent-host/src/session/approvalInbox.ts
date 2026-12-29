@@ -7,6 +7,8 @@
  */
 
 import type { ApproverIdentity } from "../bridge.js";
+import type { BusEvent } from "../notify/types.js";
+import { APPROVAL_ANSWERED_TOPIC } from "./answeredCards.js";
 import type { Visibility } from "./visibility.js";
 
 /** One contrib's broker route for the inbox; contribs without one are left out. */
@@ -142,4 +144,89 @@ export async function decidable(
   if (!entry.canDecide) return { status: 403, error: "you may not decide this request" };
   if (!entry.conversation) return { status: 404, error: "the request's conversation no longer exists" };
   return { entry };
+}
+
+/** A broker verb's raw reply. */
+export interface RelayReply {
+  status: number;
+  body: string;
+}
+
+export interface AnswerDeps extends InboxDeps {
+  /** POST the verb to the contrib's broker half as `approver`. */
+  relay(
+    contrib: string,
+    requestId: string,
+    optionId: string,
+    approver: ApproverIdentity,
+    result?: Record<string, unknown>,
+  ): Promise<RelayReply>;
+  /** Queue the answer for the conversation's owning host. */
+  publish(event: BusEvent): Promise<boolean>;
+}
+
+export type AnswerOutcome = { ok: true } | { ok: false; status: 400 | 403 | 404 | 409 | 502; error: string };
+
+/** Relay the verb, then queue it; any replica may run this. */
+export async function answerFromInbox(
+  deps: AnswerDeps,
+  approver: ApproverIdentity,
+  contrib: string,
+  requestId: string,
+  optionId: string,
+  result?: Record<string, unknown>,
+): Promise<AnswerOutcome> {
+  const found = await decidable(deps, approver, contrib, requestId);
+  if (!("entry" in found)) return { ok: false, ...found };
+  const options = found.entry.options?.map((o) => o.optionId) ?? ["approve", "deny"];
+  if (!options.includes(optionId)) return { ok: false, status: 400, error: `'${optionId}' is not an option of this request` };
+  const reply = await deps.relay(contrib, requestId, optionId, approver, result);
+  // 409: already decided or replaced.
+  if (reply.status === 409) return { ok: false, status: 409, error: "this request is no longer pending" };
+  if (reply.status >= 300) {
+    deps.warn("broker refused an approval answer", {
+      contrib,
+      request_id: requestId,
+      status: reply.status,
+      body: reply.body.slice(0, 500),
+    });
+    return { ok: false, status: 502, error: `the ${contrib} broker did not record it (${brokerError(reply.body)}); please try again` };
+  }
+  const conversationId = found.entry.conversation!.id;
+  const message = agentMessage(reply.body) ?? `Your ${contrib} request was answered "${optionId}".`;
+  const [title, ...rest] = message.trim().split("\n");
+  await deps.publish({
+    topic: APPROVAL_ANSWERED_TOPIC,
+    source: "broker",
+    resource: `broker:${conversationId}`,
+    conversationId,
+    linked: [conversationId],
+    title,
+    body: rest.join("\n").trim(),
+    data: { contrib, requestId, optionId },
+    dedupeKey: `approval-answered:${contrib}:${requestId}`,
+  });
+  return { ok: true };
+}
+
+/** The contrib-rendered `agent_message` in a verb's reply. */
+function agentMessage(body: string): string | undefined {
+  try {
+    const msg = (JSON.parse(body) as { agent_message?: unknown } | null)?.agent_message;
+    return typeof msg === "string" && msg.trim() ? msg : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** `errors` under `detail` is how scooter_broker_lib raises RequestError. */
+function brokerError(body: string): string {
+  try {
+    const j = JSON.parse(body) as { detail?: { errors?: unknown }; errors?: unknown } | null;
+    const errs = j?.detail?.errors ?? j?.errors;
+    if (Array.isArray(errs) && errs.length) return errs.map(String).join("; ");
+  } catch {
+    /* not JSON */
+  }
+  return body.slice(0, 300) || "no detail";
 }

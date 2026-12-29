@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
-import { createManagementApi, SANDBOX_SOURCE, raiseApprovalInterrupt, fetchPendingApprovals, fetchPendingApprovalsByKeys, approvalAgentMessage, approvalWithdrawnNotice, canApproveFromBroker, parseByteRange, type CanApproveAnswer } from "../../src/api/management.js";
+import { createManagementApi, WORKSPACE_SOURCE, raiseApprovalInterrupt, fetchPendingApprovals, fetchPendingApprovalsByKeys, approvalAgentMessage, approvalWithdrawnNotice, canApproveFromBroker, parseByteRange, type CanApproveAnswer } from "../../src/api/management.js";
 import { UserSkillError, type UserSkillStore } from "../../src/session/userSkillStore.js";
 import { createMemoryUserHookSettingsStore, type UserHookSettingsStore } from "../../src/hooks/userHookSettingsStore.js";
 import { createMemoryUserHookStore, type UserHookStore } from "../../src/hooks/userHookStore.js";
@@ -72,7 +72,7 @@ function fakeSessions(): SessionManager {
     }),
     get: (id) => store.get(id),
     // Resolve by the short DNS-safe hash of the threadId the broker sends.
-    getBySandboxKey: vi.fn(async (shortHash) =>
+    getByWorkspaceKey: vi.fn(async (shortHash) =>
       [...store.values()].find((c) => shortHash === shortIdOf(c.threadId)),
     ),
     list: () => [...store.values()],
@@ -378,14 +378,14 @@ describe("management API", () => {
   });
 
 
-  it("GET /conversations/:id/resources returns the sandbox size when wired", async () => {
+  it("GET /conversations/:id/resources returns the workspace size when wired", async () => {
     const size = { requests: { cpu: "500m", memory: "1Gi" }, limits: { memory: "4Gi" } };
     const api = createManagementApi({
       sessions: fakeSessions(),
       store: fakeStore([]),
       server: stubServer,
       answerInterrupt: async () => ({ ok: true }),
-      sandboxResources: async () => size,
+      workspaceResources: async () => size,
     });
     const { status, json } = await call(api, "GET", "/conversations/c1/resources");
     expect(status).toBe(200);
@@ -405,7 +405,7 @@ describe("management API", () => {
       store: fakeStore([]),
       server: stubServer,
       answerInterrupt: async () => ({ ok: true }),
-      sandboxResources: async () => {
+      workspaceResources: async () => {
         throw new Error("broker down");
       },
     });
@@ -426,7 +426,7 @@ describe("management API", () => {
   it("POST /conversations/:id/restart returns the restart result", async () => {
     const sessions = fakeSessions();
     const result = { fromImage: "os:old", toImage: "os:new", imageCurrent: true, sizeApplied: false, ready: true };
-    sessions.restartSandbox = vi.fn(async () => result);
+    sessions.restartWorkspace = vi.fn(async () => result);
     const api = createManagementApi({ sessions, store: fakeStore([]), server: stubServer, answerInterrupt: async () => ({ ok: true }) });
     const { status, json } = await call(api, "POST", "/conversations/c1/restart");
     expect(status).toBe(200);
@@ -435,8 +435,8 @@ describe("management API", () => {
 
   it("POST /conversations/:id/restart maps a run in flight to 409", async () => {
     const sessions = fakeSessions();
-    sessions.restartSandbox = vi.fn(async () => {
-      throw Object.assign(new Error("conversation c2 is running in this sandbox"), { code: 409 });
+    sessions.restartWorkspace = vi.fn(async () => {
+      throw Object.assign(new Error("conversation c2 is running in this workspace"), { code: 409 });
     });
     const api = createManagementApi({ sessions, store: fakeStore([]), server: stubServer, answerInterrupt: async () => ({ ok: true }) });
     const { status, json } = await call(api, "POST", "/conversations/c1/restart");
@@ -447,18 +447,18 @@ describe("management API", () => {
   it("POST /conversations/:id/restart 403s for another user's conversation", async () => {
     const sessions = fakeSessions();
     (sessions.get("c1") as any).owner = "bob";
-    sessions.restartSandbox = vi.fn();
+    sessions.restartWorkspace = vi.fn();
     const api = createManagementApi({ sessions, store: fakeStore([]), server: stubServer, answerInterrupt: async () => ({ ok: true }) });
     const { status } = await call(api, "POST", "/conversations/c1/restart", undefined, { "x-auth-user": "alice" });
     expect(status).toBe(403);
-    expect(sessions.restartSandbox).not.toHaveBeenCalled();
+    expect(sessions.restartWorkspace).not.toHaveBeenCalled();
   });
 
   it("POST /conversations/:id/restart lets an anonymous caller restart an owned conversation only in single-user mode", async () => {
     const restart = async (authEnforced: boolean) => {
       const sessions = fakeSessions();
       (sessions.get("c1") as any).owner = "bob";
-      sessions.restartSandbox = vi.fn(async () => ({}) as never);
+      sessions.restartWorkspace = vi.fn(async () => ({}) as never);
       const api = createManagementApi({
         sessions,
         store: fakeStore([]),
@@ -548,6 +548,18 @@ describe("management API", () => {
       identityStore: fakeIdentity({ "alice@example.com": "user-alice" }),
     });
     expect((await call(api, "GET", "/users/by-email?email=bob@example.com")).status).toBe(404);
+  });
+
+  it("GET /users/by-email answers a platform service or an admin, not a signed-in user", async () => {
+    const api = createManagementApi({
+      sessions: fakeSessions(), store: fakeStore([]), server: stubServer, answerInterrupt: async () => ({ ok: true }),
+      identityStore: fakeIdentity({ "alice@example.com": "user-alice" }), roles: adminRoles(),
+      authEnforced: true, serviceCaller: async (req) => req.headers.authorization === "Bearer svc",
+    });
+    const q = "/users/by-email?email=alice@example.com";
+    expect((await call(api, "GET", q, undefined, { "x-auth-user": "bob" })).status).toBe(403);
+    expect((await call(api, "GET", q, undefined, { authorization: "Bearer svc" })).json).toEqual({ id: "user-alice" });
+    expect((await call(api, "GET", q, undefined, ADMIN)).json).toEqual({ id: "user-alice" });
   });
 
   it("GET /users/by-email 400s a missing email, 404s when no store is wired", async () => {
@@ -788,15 +800,15 @@ describe("management API", () => {
     expect(sessions.enqueueByThread).toHaveBeenCalledWith("c1", "a remark", "files", PRIORITY_INTERRUPT);
   });
 
-  it("POST /conversations/:id/messages from a sandbox gets the sandbox source", async () => {
+  it("POST /conversations/:id/messages from a workspace gets the workspace source", async () => {
     const sessions = fakeSessions();
     const api = createManagementApi({ sessions, store: fakeStore([]), server: stubServer, answerInterrupt: async () => ({ ok: true }) });
     const { status } = await call(api, "POST", "/conversations/c1/messages", { text: "go on" }, { "x-scooter-caller": "sandbox" });
     expect(status).toBe(202);
-    expect(sessions.enqueueByThread).toHaveBeenCalledWith("c1", "go on", SANDBOX_SOURCE, PRIORITY_INTERRUPT);
+    expect(sessions.enqueueByThread).toHaveBeenCalledWith("c1", "go on", WORKSPACE_SOURCE, PRIORITY_INTERRUPT);
   });
 
-  it("POST /conversations/:id/messages from a sandbox keeps its own source", async () => {
+  it("POST /conversations/:id/messages from a workspace keeps its own source", async () => {
     const sessions = fakeSessions();
     const api = createManagementApi({ sessions, store: fakeStore([]), server: stubServer, answerInterrupt: async () => ({ ok: true }) });
     await call(api, "POST", "/conversations/c1/messages", { text: "a remark", source: "files" }, { "x-scooter-caller": "sandbox" });
@@ -1174,52 +1186,52 @@ describe("management API", () => {
     });
   });
 
-  // --- sandbox file I/O for contribs ------------------------------------------
+  // --- workspace file I/O for contribs ------------------------------------------
 
   const baseDeps = () => ({ sessions: fakeSessions(), store: fakeStore([]), server: stubServer, answerInterrupt: async () => ({ ok: true }) });
 
   it("POST /conversations/:id/files writes to the caller's dir and returns the path", async () => {
-    const writeSandboxFile = vi.fn(async (_id: string, f: { dir: string; name: string }) => `${f.dir}/${f.name}`);
-    const api = createManagementApi({ ...baseDeps(), writeSandboxFile });
+    const writeWorkspaceFile = vi.fn(async (_id: string, f: { dir: string; name: string }) => `${f.dir}/${f.name}`);
+    const api = createManagementApi({ ...baseDeps(), writeWorkspaceFile });
     const { status, json } = await call(api, "POST", "/conversations/c1/files", { dir: "/workspace/out", name: "cat.png", data: "YWJj" });
     expect(status).toBe(201);
     expect((json as any).path).toBe("/workspace/out/cat.png");
-    expect(writeSandboxFile).toHaveBeenCalledWith("c1", { dir: "/workspace/out", name: "cat.png", data: "YWJj" });
+    expect(writeWorkspaceFile).toHaveBeenCalledWith("c1", { dir: "/workspace/out", name: "cat.png", data: "YWJj" });
   });
 
   it("POST /conversations/:id/files rejects a missing field or a dir outside /workspace", async () => {
-    const writeSandboxFile = vi.fn();
-    const api = createManagementApi({ ...baseDeps(), writeSandboxFile });
+    const writeWorkspaceFile = vi.fn();
+    const api = createManagementApi({ ...baseDeps(), writeWorkspaceFile });
     expect((await call(api, "POST", "/conversations/c1/files", { dir: "/workspace", name: "a" })).status).toBe(400);
     expect((await call(api, "POST", "/conversations/c1/files", { dir: "/workspace/../etc", name: "a", data: "YQ==" })).status).toBe(400);
     expect((await call(api, "POST", "/conversations/c1/files", { dir: "/tmp", name: "a", data: "YQ==" })).status).toBe(400);
-    expect(writeSandboxFile).not.toHaveBeenCalled();
+    expect(writeWorkspaceFile).not.toHaveBeenCalled();
   });
 
-  it("POST /conversations/:id/files 501s when no writer is wired (fake sandbox)", async () => {
+  it("POST /conversations/:id/files 501s when no writer is wired (fake workspace)", async () => {
     const api = createManagementApi(baseDeps());
     const { status } = await call(api, "POST", "/conversations/c1/files", { dir: "/workspace/x", name: "a", data: "YQ==" });
     expect(status).toBe(501);
   });
 
-  it("GET /conversations/:id/files?path=... reads through readSandboxFile", async () => {
-    const readSandboxFile = vi.fn(async () => ({ data: "YWJj" }));
-    const api = createManagementApi({ ...baseDeps(), readSandboxFile });
+  it("GET /conversations/:id/files?path=... reads through readWorkspaceFile", async () => {
+    const readWorkspaceFile = vi.fn(async () => ({ data: "YWJj" }));
+    const api = createManagementApi({ ...baseDeps(), readWorkspaceFile });
     const { status, json } = await call(api, "GET", "/conversations/c1/files?path=/workspace/uploads/cat.png");
     expect(status).toBe(200);
     expect((json as any).data).toBe("YWJj");
-    expect(readSandboxFile).toHaveBeenCalledWith("c1", "/workspace/uploads/cat.png");
+    expect(readWorkspaceFile).toHaveBeenCalledWith("c1", "/workspace/uploads/cat.png");
   });
 
   it("GET /conversations/:id/files refuses a path outside /workspace and 404s a reader error", async () => {
-    const readSandboxFile = vi.fn(async () => ({ error: "no such file" }));
-    const api = createManagementApi({ ...baseDeps(), readSandboxFile });
+    const readWorkspaceFile = vi.fn(async () => ({ error: "no such file" }));
+    const api = createManagementApi({ ...baseDeps(), readWorkspaceFile });
     expect((await call(api, "GET", "/conversations/c1/files?path=/etc/passwd")).status).toBe(400);
     expect((await call(api, "GET", "/conversations/c1/files?path=/workspace/nope.png")).status).toBe(404);
-    expect(readSandboxFile).toHaveBeenCalledTimes(1);
+    expect(readWorkspaceFile).toHaveBeenCalledTimes(1);
   });
 
-  it("GET /conversations/:id/files 501s when no reader is wired (fake sandbox)", async () => {
+  it("GET /conversations/:id/files 501s when no reader is wired (fake workspace)", async () => {
     const api = createManagementApi(baseDeps());
     const { status } = await call(api, "GET", "/conversations/c1/files?path=/workspace/x.png");
     expect(status).toBe(501);
@@ -1312,16 +1324,16 @@ describe("management API", () => {
     expect(json).toEqual({ ready: false, status: "running" });
   });
 
-  it("GET /ready uses the sandboxReady probe when there are no web services (fake sandbox)", async () => {
+  it("GET /ready uses the workspaceReady probe when there are no web services (fake workspace)", async () => {
     const api = createManagementApi({
       sessions: fakeSessions(), store: fakeStore([]), server: stubServer,
-      answerInterrupt: async () => ({ ok: true }), sandboxReady: async () => true,
+      answerInterrupt: async () => ({ ok: true }), workspaceReady: async () => true,
     });
     const { json } = await call(api, "GET", "/conversations/c1/ready");
     expect(json).toEqual({ ready: true, status: "running" });
   });
 
-  it("GET /ready reports ready:false with neither web services nor a sandboxReady probe", async () => {
+  it("GET /ready reports ready:false with neither web services nor a workspaceReady probe", async () => {
     const api = createManagementApi({
       sessions: fakeSessions(), store: fakeStore([]), server: stubServer,
       answerInterrupt: async () => ({ ok: true }),
@@ -1451,7 +1463,7 @@ describe("management API", () => {
       const sessions = {
         ...fakeSessions(),
         get: (id: string) => map.get(id),
-        getBySandboxKey: vi.fn(async (h: string) =>
+        getByWorkspaceKey: vi.fn(async (h: string) =>
           [...map.values()].find((cc) => shortIdOf(cc.threadId) === h),
         ),
         revive: vi.fn(async (id: string) => {
@@ -1535,7 +1547,7 @@ describe("management API", () => {
       const sessions = {
         ...fakeSessions(),
         get: (id: string) => (id === UUID ? c : undefined),
-        getBySandboxKey: vi.fn(async (h: string) => (h === SHORT ? c : undefined)),
+        getByWorkspaceKey: vi.fn(async (h: string) => (h === SHORT ? c : undefined)),
       } as unknown as SessionManager;
       const store = fakeStore(events);
       const appended: AguiEvent[] = [];
@@ -1709,7 +1721,7 @@ describe("management API", () => {
   });
 
   describe("fetchPendingApprovals (revive re-raise query — the short-id id-space)", () => {
-    // The broker keys requests by the sandbox short-id, not the thread UUID.
+    // The broker keys requests by the workspace short-id, not the thread UUID.
     const UUID = "5e1949ce-c98c-4c52-bb43-afe923b040ce";
     const SHORT = shortId(UUID); // what the broker actually keys on
     const PATH = "/aws/aws/pending";
@@ -1786,7 +1798,7 @@ describe("management API", () => {
     });
 
     it("byKeys finds requests a contrib stored under the full conversation id, once each", async () => {
-      // handoff and commits key by the conversation id, aws by the sandbox key.
+      // handoff and commits key by the conversation id, aws by the workspace key.
       const fetchFn = mockFetch({
         [SHORT]: [{ request_id: "aws-1" }],
         [UUID]: [{ request_id: "handoff-1" }, { request_id: "aws-1" }],
@@ -2373,7 +2385,7 @@ describe("management API", () => {
       expect(res.status).toBe(503);
     });
 
-    it("forwards a conversation call to <brokerPrefix>/conversation/<sandboxKey>/<rest>", async () => {
+    it("forwards a conversation call to <brokerPrefix>/conversation/<workspaceKey>/<rest>", async () => {
       const { api, seen } = mk({ reply: { items: [] } });
       const res = await call(api, "GET", "/conversations/c1/contrib-api/echo/list?x=1", undefined, { "x-auth-user": "alice" });
       expect(res).toEqual({ status: 200, json: { items: [] } });
@@ -2638,7 +2650,7 @@ describe("sessions routes (children a pod service such as VS Code drives)", () =
     expect(spawn).not.toHaveBeenCalled();
   });
 
-  it("refuses a session while the parent's sandbox is not running", async () => {
+  it("refuses a session while the parent's workspace is not running", async () => {
     const { api, sessions, spawn } = setup();
     Object.assign(sessions.get("c1")!, { status: "suspended" });
     expect((await call(api, "POST", "/conversations/c1/sessions", {})).status).toBe(409);
@@ -2680,31 +2692,38 @@ describe("canApproveFromBroker", () => {
   });
 });
 
-describe("approvals inbox", () => {
+
+describe("approvals inbox (stateless)", () => {
   const row = (over: Record<string, unknown> = {}) => ({
     request_id: "r1", message: "Read prod logs?", kind: "permissions.ask", data: {}, conversation_id: "c1",
     owner: "priya", created_at: 2000, expires_at: null, summary: "Debugging checkout 502s.", mine: false,
     can_decide: true, ...over,
   });
-  const setup = (rows: unknown[] | Error, opts: { anonymous?: boolean } = {}) => {
-    const answerInterrupt = vi.fn(async () => ({ ok: true }));
+  const setup = (rows: unknown[] | Error, opts: { anonymous?: boolean; reply?: { status: number; body: string } } = {}) => {
     const fetched: string[] = [];
+    const relay = vi.fn(async () => opts.reply ?? { status: 200, body: JSON.stringify({ agent_message: "Approved.\nLogs are readable for 1h." }) });
+    const publish = vi.fn(async () => true);
     const api = createManagementApi({
-      sessions: fakeSessions(), store: fakeStore([]), server: stubServer, answerInterrupt,
+      // No conversation is hosted here: any replica answers.
+      sessions: fakeSessions(), store: fakeStore([]), server: stubServer,
       resolveUser: () => ({ id: opts.anonymous ? "" : "boss", anonymous: !!opts.anonymous }),
-      approvalInbox: {
-        contribs: { permissions: { inboxPath: "/permissions/approvals/inbox" }, aws: { inboxPath: null } },
-        fetch: async (path, approver) => {
-          fetched.push(`${path} ${approver.id}`);
-          if (rows instanceof Error) throw rows;
-          return { requests: rows };
+      stateless: {
+        approvalInbox: {
+          contribs: { permissions: { inboxPath: "/permissions/approvals/inbox" }, aws: { inboxPath: null } },
+          fetch: async (path, approver) => {
+            fetched.push(`${path} ${approver.id}`);
+            if (rows instanceof Error) throw rows;
+            return { requests: rows };
+          },
+          conversation: async (key) => (key === "c1" ? { id: "c1", title: "Checkout 502s", visibility: "private" } : undefined),
+          person: async (id) => (id === "priya" ? { name: "Priya Patel" } : undefined),
+          warn: () => {},
+          relay,
+          publish,
         },
-        conversation: async (key) => (key === "c1" ? { id: "c1", title: "Checkout 502s", visibility: "private" } : undefined),
-        person: async (id) => (id === "priya" ? { name: "Priya Patel" } : undefined),
-        warn: () => {},
       },
     });
-    return { api, answerInterrupt, fetched };
+    return { api, fetched, relay, publish };
   };
 
   it("lists each contrib's requests with their conversation", async () => {
@@ -2727,27 +2746,44 @@ describe("approvals inbox", () => {
     expect(json).toEqual({ requests: [], unavailable: ["permissions"] });
   });
 
-  it("answers a request the user may decide in its conversation", async () => {
-    const { api, answerInterrupt } = setup([row()]);
-    const { status } = await call(api, "POST", "/approval-inbox/permissions/r1", { optionId: "deny" });
+  it("relays an answer to the broker, then queues it for the owning host", async () => {
+    const { api, relay, publish } = setup([row()]);
+    const { status } = await call(api, "POST", "/approval-inbox/permissions/r1", { optionId: "approve" });
     expect(status).toBe(200);
-    expect(answerInterrupt).toHaveBeenCalledWith(
-      "c1", { interruptId: "r1", status: "resolved", payload: { optionId: "deny" } }, expect.objectContaining({ id: "boss" }),
-    );
+    expect(relay).toHaveBeenCalledWith("permissions", "r1", "approve", expect.objectContaining({ id: "boss" }), undefined);
+    expect(publish).toHaveBeenCalledWith({
+      topic: "broker.approval.answered", source: "broker", resource: "broker:c1", conversationId: "c1", linked: ["c1"],
+      title: "Approved.", body: "Logs are readable for 1h.",
+      data: { contrib: "permissions", requestId: "r1", optionId: "approve" }, dedupeKey: "approval-answered:permissions:r1",
+    });
+  });
+
+  it("refuses an option the request does not offer", async () => {
+    const { api, relay } = setup([row({ options: [{ optionId: "approve" }, { optionId: "deny" }] })]);
+    expect((await call(api, "POST", "/approval-inbox/permissions/r1", { optionId: "maybe" })).status).toBe(400);
+    expect(relay).not.toHaveBeenCalled();
   });
 
   it("refuses even a deny from someone who may not decide it", async () => {
-    const { api, answerInterrupt } = setup([row({ mine: true, can_decide: false })]);
-    const { status } = await call(api, "POST", "/approval-inbox/permissions/r1", { optionId: "deny" });
-    expect(status).toBe(403);
-    expect(answerInterrupt).not.toHaveBeenCalled();
+    const { api, relay } = setup([row({ mine: true, can_decide: false })]);
+    expect((await call(api, "POST", "/approval-inbox/permissions/r1", { optionId: "deny" })).status).toBe(403);
+    expect(relay).not.toHaveBeenCalled();
   });
 
   it("404s a request no longer in the user's inbox", async () => {
-    const { api, answerInterrupt } = setup([]);
-    const { status } = await call(api, "POST", "/approval-inbox/permissions/r1", { optionId: "approve" });
-    expect(status).toBe(404);
-    expect(answerInterrupt).not.toHaveBeenCalled();
+    const { api, relay } = setup([]);
+    expect((await call(api, "POST", "/approval-inbox/permissions/r1", { optionId: "approve" })).status).toBe(404);
+    expect(relay).not.toHaveBeenCalled();
+  });
+
+  it("queues nothing when the broker refuses or the request was already decided", async () => {
+    for (const [reply, want] of [[{ status: 500, body: '{"detail":{"errors":["db down"]}}' }, 502], [{ status: 409, body: "" }, 409]] as const) {
+      const { api, publish } = setup([row()], { reply });
+      const { status, json } = await call(api, "POST", "/approval-inbox/permissions/r1", { optionId: "approve" });
+      expect(status).toBe(want);
+      if (want === 502) expect((json as { error: string }).error).toContain("db down");
+      expect(publish).not.toHaveBeenCalled();
+    }
   });
 
   it("is closed to anonymous users", async () => {

@@ -9,7 +9,7 @@
  */
 
 import { type APIRequestContext, type Page } from "@playwright/test";
-import { assertNoHorizontalScroll, expect, PHONE, shot, test } from "./fixtures.js";
+import { assertNoHorizontalScroll, expect, fillStable, PHONE, shot, test } from "./fixtures.js";
 import { fastOnly } from "./target.js";
 
 const STAGES = ["Design", "In progress", "Review", "Done"];
@@ -325,6 +325,58 @@ fastOnly("the kanban broker routes are stubbed in the browser")("kanban /boards 
     await expect(lane(page, board.stages[0].id).locator(card)).toHaveCount(1, { timeout: 20_000 });
     await request.put(`${base}/conversations/${id}/folder`, { data: { folderId: board.stages[2].id } });
     await expect(lane(page, board.stages[2].id).locator(card)).toHaveCount(1, { timeout: 20_000 });
+  });
+
+  test("the sidebar search narrows the board's cards, and clearing it shows them all", async ({ chat, page, request, baseURL }) => {
+    const base = baseURL ?? "http://localhost:5173";
+    const kanban = await serveKanban(page, request, base);
+    const board = await kanban.board(`e2e-board-search-${Date.now()}`);
+    const nonce = `n${Date.now().toString(36)}`;
+    const ids: string[] = [];
+    for (const text of [`apples ${nonce}`, `pears ${nonce}`]) {
+      await chat.open();
+      await chat.send(text);
+      await chat.waitForReply(/dummy agent/i);
+      await expect.poll(() => threadId(page)).not.toBeNull();
+      ids.push(threadId(page)!);
+      await request.put(`${base}/conversations/${threadId(page)}/folder`, { data: { folderId: board.stages[0].id } });
+    }
+    const [apples, pears] = ids.map((id) => page.locator(`[data-testid="kanban-card"][data-conversation-id="${id}"]`));
+    // Light and dark screenshots for the PR, under KANBAN_SHOTS.
+    const searchShot = async (name: string) => {
+      if (!process.env.KANBAN_SHOTS) return;
+      for (const colorScheme of ["light", "dark"] as const) {
+        await page.emulateMedia({ colorScheme });
+        await page.screenshot({ path: `${process.env.KANBAN_SHOTS}/search-${name}-${colorScheme}.png` });
+      }
+      await page.emulateMedia({ colorScheme: "light" });
+    };
+
+    await page.goto(`/boards/${board.folder}`);
+    await expect(apples).toHaveCount(1, { timeout: 20_000 });
+    await expect(pears).toHaveCount(1);
+    await searchShot("none");
+
+    const search = page.getByTestId("session-search");
+    await fillStable(search, `apples ${nonce}`);
+    await expect(pears).toHaveCount(0);
+    await expect(apples).toHaveCount(1);
+    await searchShot("match");
+
+    await fillStable(search, `no-such-card-${nonce}`);
+    await expect(page.getByTestId("kanban-card")).toHaveCount(0);
+    await expect(page.getByTestId("kanban-search-empty")).toBeVisible();
+    await searchShot("empty");
+
+    // Edit board shows every card, whatever the search.
+    await page.getByTestId("kanban-edit-stages").click();
+    await expect(apples).toHaveCount(1);
+    await page.getByTestId("kanban-edit-stages").click();
+
+    await fillStable(search, "");
+    await expect(apples).toHaveCount(1);
+    await expect(pears).toHaveCount(1);
+    await expect(page.getByTestId("kanban-search-empty")).toHaveCount(0);
   });
 
   test("a drop lands where it was dropped, and the lane keeps that order", async ({ chat, page, request, baseURL }) => {
@@ -994,7 +1046,13 @@ fastOnly("the kanban broker routes are stubbed in the browser")("kanban /boards 
     await expect(lane(page, review.id).locator(card)).toHaveCount(1);
     await expect(page.getByTestId("kanban-moved-toast")).toBeVisible();
 
-    // The same with a tap outside the stages: the card stays where it is.
+    // The same with a tap outside the stages: the card stays where it is. The strip pages to
+    // the card's new stage with a smooth scroll; a touch while it moves stops the scroll instead.
+    await expect(async () => {
+      const before = (await card.boundingBox())!.x;
+      await page.waitForTimeout(150);
+      expect((await card.boundingBox())!.x).toBe(before);
+    }).toPass({ timeout: 10_000 });
     const box2 = (await card.boundingBox())!;
     await touch("touchStart", box2.x + box2.width / 2, box2.y + box2.height / 2);
     await expect(overlay).toBeVisible();
@@ -1184,6 +1242,35 @@ fastOnly("the kanban broker routes are stubbed in the browser")("kanban /boards 
     // Back on Chat, the open card's thread is there.
     await side.getByTestId("kanban-tab-chat").click();
     await expect(side.getByText(/schema work/).first()).toBeVisible();
+  });
+
+  test("the Details tab moves a card to another board's first stage", async ({ chat, page, request, baseURL }) => {
+    const base = baseURL ?? "http://localhost:5173";
+    const kanban = await serveKanban(page, request, base);
+    const board = await kanban.board(`e2e-board-from-${Date.now()}`);
+    const other = await kanban.board(`e2e-board-to-${Date.now()}`);
+    await chat.open();
+    await page.locator('[data-testid="new-session"]').click();
+    await chat.send("move me");
+    await chat.waitForReply(/dummy agent/i);
+    const id = threadId(page)!;
+    await request.put(`${base}/conversations/${id}/folder`, { data: { folderId: board.stages[1].id } });
+    const card = page.locator(`[data-testid="kanban-card"][data-conversation-id="${id}"]`);
+
+    await page.goto(`/boards/${board.folder}`);
+    await card.getByRole("button").first().click();
+    const side = page.getByTestId("kanban-chat");
+    await side.getByTestId("kanban-tab-details").click();
+    const picker = side.getByTestId("kanban-details-board");
+    await expect(picker).toHaveValue(board.folder);
+    await picker.selectOption(other.folder);
+
+    // Filed in the other board's first stage, recorded there, and gone from this board.
+    await expect.poll(() => filedIn(request, base, id)).toBe(other.stages[0].id);
+    await expect.poll(() => kanban.puts.at(-1)).toEqual({ id, body: { column: other.stages[0].id } });
+    await expect(card).toHaveCount(0);
+    await page.goto(`/boards/${other.folder}`);
+    await expect(lane(page, other.stages[0].id).locator(`[data-conversation-id="${id}"]`)).toBeVisible();
   });
 
   // A user's move past prompt gates asks whether the card's agent should make it, so the

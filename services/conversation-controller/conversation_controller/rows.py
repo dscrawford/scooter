@@ -103,7 +103,7 @@ class ConversationRows:
             logger.warning("conversations live-row read failed", extra={**_C, "error": str(err)})
             return None
 
-    def referenced_sandboxes(self) -> set[str] | None:
+    def referenced_workspaces(self) -> set[str] | None:
         """Every sandbox_ref any row holds, or None when unreadable (the reaper must then skip)."""
         try:
             with self._cursor() as cur:
@@ -114,7 +114,7 @@ class ConversationRows:
             logger.warning("conversations sandbox_ref read failed", extra={**_C, "error": str(err)})
             return None
 
-    def reapable_sandboxes(self, idle_before_ms: int, only: str | None = None) -> set[str] | None:
+    def reapable_workspaces(self, idle_before_ms: int, only: str | None = None) -> set[str] | None:
         """Sandbox refs whose every row is Suspended, unhosted, unstarred and idle, or None when unreadable."""
         # bool_and skips NULLs, so every term must be NULL-safe.
         try:
@@ -133,13 +133,13 @@ class ConversationRows:
             logger.warning("conversations reapable read failed", extra={**_C, "error": str(err)})
             return None
 
-    def set_phase(self, conversation_id: str, phase: str) -> bool:
-        """Mirror a phase onto the row, returning True when a row was updated (a miss is not an error)."""
+    def set_phase(self, conversation_id: str, phase: str, generation: int) -> bool:
+        """Write a phase decided at an epoch, returning False when the row is gone or a newer claim won."""
         try:
             with self._cursor() as cur:
                 cur.execute(
-                    "UPDATE conversations SET phase = %s WHERE id = %s",
-                    (phase, conversation_id),
+                    "UPDATE conversations SET phase = %s WHERE id = %s AND host_generation = %s",
+                    (phase, conversation_id, generation),
                 )
                 return cur.rowcount > 0
         except Exception as err:  # noqa: BLE001

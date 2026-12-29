@@ -47,6 +47,17 @@ jobs:
           out=$(nix build .#agent --no-link --print-out-paths)
           cachix push scooter "$out"
           cachix pin scooter agent-x86_64-linux "$out" --keep-revisions 3
+      # Fallback for when Cachix can't serve it; see restore-agent.
+      - name: write goose for the Actions cache
+        id: agent-nar
+        run: |
+          set -euo pipefail
+          .github/scripts/agent-nar.sh save "$RUNNER_TEMP/agent-nar"
+          echo "key=$(.github/scripts/agent-nar.sh key)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/agent-nar
+          key: ${{ steps.agent-nar.outputs.key }}
 
   publish:
     name: publish ${{ matrix.image.name }} (${{ matrix.arch.nix }})
@@ -71,7 +82,7 @@ jobs:
           # Every image is nix2container, pushed with `<attr>.copyTo`; names follow
           # the agent-* convention deploy.sh and the kubenix module use.
           - { name: agent-host, attr: agent-host-image, unfree: false }
-          - { name: agent-sandbox-ui, attr: ui-image, unfree: false }
+          - { name: agent-ui, attr: ui-image, unfree: false }
           - { name: agent-broker, attr: broker-image, unfree: false }
           - { name: agent-scheduler, attr: scheduler-image, unfree: false }
           - { name: agent-webhooks, attr: webhooks-image, unfree: false }
@@ -86,7 +97,7 @@ jobs:
           - { name: conversation-controller, attr: conversation-controller-image, unfree: false }
           - { name: conversation-router, attr: conversation-router-image, unfree: false }
           - { name: warm-store-controller, attr: warm-store-controller-image, unfree: false }
-          - { name: agent-sandbox-os, attr: sandbox-os-image, unfree: false }
+          - { name: agent-workspace-os, attr: workspace-os-image, unfree: false }
     steps:
       - uses: actions/checkout@v5
         with:
@@ -166,13 +177,13 @@ jobs:
       matrix:
         include:
           - { image: agent-host, attr: agent-host-image }
-          - { image: agent-sandbox-ui, attr: ui-image }
+          - { image: agent-ui, attr: ui-image }
           - { image: agent-broker, attr: broker-image }
           - { image: agent-scheduler, attr: scheduler-image }
           - { image: agent-webhooks, attr: webhooks-image }
           - { image: agent-db-migrator, attr: db-migrator-image }
           - { image: agent-host-claude, attr: agent-host-image-claude, unfree: true }
-          - { image: agent-sandbox-os, attr: sandbox-os-image }
+          - { image: agent-workspace-os, attr: workspace-os-image }
           - { image: remote-agent, attr: remote-agent-image, unfree: true }
           - { image: byoc-controller, attr: byoc-controller-image }
           - { image: conversation-controller, attr: conversation-controller-image }

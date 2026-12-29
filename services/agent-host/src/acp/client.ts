@@ -21,7 +21,7 @@ import {
 import type * as schema from "@zed-industries/agent-client-protocol";
 
 import type { ExecBackend } from "../types.js";
-import { createSandboxClientHandlers } from "./sandboxHandlers.js";
+import { createWorkspaceClientHandlers } from "./workspaceHandlers.js";
 import { renameGooseSession } from "./gooseSessionDb.js";
 import {
   contextUsageFromUsageUpdate,
@@ -30,6 +30,7 @@ import {
 } from "./sessionUpdateFilter.js";
 import { debug, debugError } from "../debug.js";
 import { filterCancelRequests } from "./cancelRequestFilter.js";
+import { fixSetModelMethod } from "./setModelMethod.js";
 import { installAcpSdkErrorLog } from "./sdkErrorLog.js";
 import { assertOnlyOffered, enabledExtensions, tapAgentInfo, type AgentInfo } from "./gooseExtensions.js";
 import type { OfferedMcpServer } from "../agent/mcpServerRegistry.js";
@@ -132,7 +133,7 @@ export interface AcpClient {
   newSession(params: NewSessionParams): Promise<{ sessionId: string }>;
   prompt(params: PromptParams): Promise<{ stopReason: string }>;
   cancel(sessionId: string): Promise<void>;
-  /** Best-effort kill of every live sandbox terminal for this client, stopping a running command rather than only future ones.
+  /** Best-effort kill of every live workspace terminal for this client, stopping a running command rather than only future ones.
    *  `sessionId` scopes the kill on a client that multiplexes several conversations (a BYOC container). */
   killActiveTerminals(graceForPendingSpawn?: boolean, sessionId?: string): Promise<void>;
 
@@ -158,14 +159,16 @@ export interface AcpClientDeps {
   env: Record<string, string>;
   /** Services Goose's fs/* and terminal/* client-method calls. */
   exec: ExecBackend;
-  /** goose's shell and file tools, an MCP server that runs them in the sandbox. */
-  sandboxTools?: { server: OfferedMcpServer; timeoutS: number };
+  /** goose's shell and file tools, an MCP server that runs them in the workspace. */
+  workspaceTools?: { server: OfferedMcpServer; timeoutS: number };
   /** Back-pressure: when set, goose runs with GOOSE_MODE=approve and each per-tool permission request is auto-answered, allowed normally but rejected when this returns true so goose ends the turn and the queued item injects. */
   shouldYield?: () => boolean;
   /** PreToolUse hooks at the tool gate; a returned reason rejects. */
   gateTool?: (call: { toolCallId: string; title: string; rawInput: unknown }) => Promise<string | undefined>;
   /** Transcript recorder for the test harness, called with each normalized ACP session/update goose sends. */
   recordRaw?: (update: SessionUpdate) => void;
+  /** goose's session handling, or plain ACP for other agents. */
+  flavor?: "goose" | "plain";
   /** The session id goose runs under, and goose's session DB. */
   sessionAs?: { id: string; dbPath: string };
 }
@@ -265,7 +268,9 @@ export async function createAcpClient(deps: AcpClientDeps): Promise<AcpClient> {
   const toAgent = Writable.toWeb(child.stdin) as WritableStream<Uint8Array>;
   const fromAgent = Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>;
   let agentInfo: AgentInfo | undefined;
-  const rawStream: Stream = tapAgentInfo(ndJsonStream(toAgent, fromAgent), (info) => (agentInfo = info));
+  const rawStream: Stream = fixSetModelMethod(
+    tapAgentInfo(ndJsonStream(toAgent, fromAgent), (info) => (agentInfo = info)),
+  );
 
   const updateCbs = new Set<(sessionId: string, u: SessionUpdate) => void>();
   const terminalCreatedCbs = new Set<(terminalId: string, command: string, args: string[]) => void>();
@@ -275,7 +280,7 @@ export async function createAcpClient(deps: AcpClientDeps): Promise<AcpClient> {
 
   // fs/* and terminal/* handlers come from a standalone factory; terminal-create is
   // forwarded to subscribers so the bridge can surface the command as the tool call's args.
-  const sandbox = createSandboxClientHandlers(deps.exec, (terminalId, command, args) => {
+  const sandbox = createWorkspaceClientHandlers(deps.exec, (terminalId, command, args) => {
     for (const cb of terminalCreatedCbs) cb(terminalId, command, args);
   });
 
@@ -358,17 +363,33 @@ export async function createAcpClient(deps: AcpClientDeps): Promise<AcpClient> {
     },
   });
 
+  // Any agent: servers in `mcpServers`, model via set_model.
+  const newPlainSession = async (params: NewSessionParams): Promise<{ sessionId: string }> => {
+    const offered = (params.mcpServers ?? []) as OfferedMcpServer[];
+    const servers = [...offered, ...(deps.workspaceTools ? [deps.workspaceTools.server] : [])];
+    try {
+      const res = await conn.newSession({ cwd: params.cwd, mcpServers: servers as never });
+      if (params.model) await conn.setSessionModel({ sessionId: res.sessionId, modelId: params.model });
+      return { sessionId: res.sessionId };
+    } catch (e) {
+      stopping = true;
+      await closeChild(child);
+      throw e;
+    }
+  };
+
   return {
     async initialize(_params) {
       return { protocolVersion: 1 };
     },
     async newSession(params) {
+      if (deps.flavor === "plain") return newPlainSession(params);
       const offered = (params.mcpServers ?? []) as OfferedMcpServer[];
-      const allowed = [...offered, ...(deps.sandboxTools ? [deps.sandboxTools.server] : [])];
+      const allowed = [...offered, ...(deps.workspaceTools ? [deps.workspaceTools.server] : [])];
       const res = await conn.newSession({
         cwd: params.cwd,
         mcpServers: offered as never,
-        _meta: { enabledExtensions: enabledExtensions(offered, deps.sandboxTools) },
+        _meta: { enabledExtensions: enabledExtensions(offered, deps.workspaceTools) },
       });
       try {
         assertOnlyOffered(agentInfo, res._meta, allowed);

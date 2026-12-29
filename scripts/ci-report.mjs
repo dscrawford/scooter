@@ -53,13 +53,16 @@ export const RELEASE_FILES = ["VERSION", "CHANGELOG.md"];
 export const isReleaseOnly = (files) =>
   files.length > 0 && files.every((f) => RELEASE_FILES.includes(f));
 
+/** A PR's own run; invariants.yml runs as `pull_request_target`. */
+const PR_EVENTS = ["pull_request", "pull_request_target"];
+
 /** For a release-only change, `skip` on the PR and `release` in the queue; else `pr` for an unlabelled PR, else `full`. */
 export function tierFor(event, labels = [], files = []) {
   if (isReleaseOnly(files)) {
-    if (event === "pull_request") return "skip";
+    if (PR_EVENTS.includes(event)) return "skip";
     if (event === "merge_group") return "release";
   }
-  return event !== "pull_request" || labels.includes(FULL_TIER_LABEL)
+  return !PR_EVENTS.includes(event) || labels.includes(FULL_TIER_LABEL)
     ? "full"
     : "pr";
 }
@@ -194,11 +197,17 @@ export function renderComment(sections, gates) {
     return `${startTag(id, s.status)}\n${s.content}\n${endTag(id)}`;
   });
   const { blocking, pending } = evaluateGates(sections, gates);
+  // A failed advisory gate must not read as all green.
+  const flagged = gates.filter(
+    (g) => g.advisory && ["fail", "warn"].includes(sections.get(g.id)?.status),
+  ).length;
   const verdict = blocking.length
     ? `❌ ${blocking.length} gate${blocking.length === 1 ? "" : "s"} failing`
     : pending.length
       ? `⏳ ${pending.length} gate${pending.length === 1 ? "" : "s"} still to report`
-      : "✅ all gates satisfied";
+      : flagged
+        ? `⚠️ mergeable, but ${flagged} advisory gate${flagged === 1 ? " needs" : "s need"} a look`
+        : "✅ all gates satisfied";
   return [
     MARKER,
     "",

@@ -210,6 +210,8 @@ export const conversationNotifications = pgTable("conversation_notifications", {
 	// You can use { mode: "bigint" } if numbers are exceeding js number limitations
 	createdAt: bigint("created_at", { mode: "number" }).notNull(),
 	// You can use { mode: "bigint" } if numbers are exceeding js number limitations
+	claimedUntil: bigint("claimed_until", { mode: "number" }),
+	// You can use { mode: "bigint" } if numbers are exceeding js number limitations
 	deliveredAt: bigint("delivered_at", { mode: "number" }),
 	// You can use { mode: "bigint" } if numbers are exceeding js number limitations
 	seenAt: bigint("seen_at", { mode: "number" }),
@@ -310,6 +312,19 @@ export const conversationAssets = pgTable("conversation_assets", {
 	index("conversation_assets_by_conv").using("btree", table.conversationId.asc().nullsLast().op("text_ops")),
 	index("conversation_assets_by_id").using("btree", table.assetId.asc().nullsLast().op("text_ops")),
 	primaryKey({ columns: [table.conversationId, table.assetId], name: "conversation_assets_pkey"}),
+]);
+
+export const agentMemoryFiles = pgTable("agent_memory_files", {
+	owner: text().notNull(),
+	agent: text().notNull(),
+	path: text().notNull(),
+	content: text().notNull(),
+	// You can use { mode: "bigint" } if numbers are exceeding js number limitations
+	version: bigint({ mode: "number" }).notNull(),
+	// You can use { mode: "bigint" } if numbers are exceeding js number limitations
+	updatedAt: bigint("updated_at", { mode: "number" }).notNull(),
+}, (table) => [
+	primaryKey({ columns: [table.path, table.owner, table.agent], name: "agent_memory_files_pkey"}),
 ]);
 
 export const userHooks = pgTable("user_hooks", {

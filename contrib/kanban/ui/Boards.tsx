@@ -54,6 +54,7 @@ import {
   useFolders,
   useOpenConversation,
   usePendingApprovals,
+  useSidebarSearch,
   useTouchDrag,
   useViewRoute,
   type ViewConversation,
@@ -685,7 +686,7 @@ export default function BoardsView() {
         tags={current.row.tags ?? []}
         skills={current.row.skills ?? []}
         gates={current.row.gates ?? []}
-        boards={shown.map((b) => b.folder)}
+        boards={shown.map((b) => ({ ...b.folder, first: b.row.stages[0]?.id ?? "" }))}
         conversations={conversations.filter((c) => onBoard(current.row, c))}
         navigate={navigate}
         rename={(name) => rename(current.folder.id, name)}
@@ -802,7 +803,8 @@ function Board({
   tags: Tag[];
   skills: Skill[];
   gates: Gate[];
-  boards: ViewFolder[];
+  /** Every board, with the stage a card moved onto it lands in. */
+  boards: Array<ViewFolder & { first: string }>;
   conversations: ViewConversation[];
   navigate(path: string): void;
   rename(name: string): Promise<unknown>;
@@ -919,21 +921,25 @@ function Board({
     setForYou(!forYou);
   };
   const filtering = forYou && !editing;
+  const sidebarSearch = useSidebarSearch();
+  const search = editing ? null : sidebarSearch;
   // Each lane's cards, the most recent LANE_PAGE (or more once scrolled) shown; under the
-  // For you filter, every card waiting on the user and nothing else.
+  // For you filter or a sidebar search, every matching card and nothing else.
   const { lanes, counts } = useMemo(() => {
     const all: Record<string, ViewConversation[]> = Object.fromEntries(stages.map((s) => [s.id, []]));
-    for (const conv of conversations) if (!filtering || todosOf.has(conv.id)) all[stageOf(conv)]?.push(conv);
+    for (const conv of conversations) {
+      if ((!filtering || todosOf.has(conv.id)) && (!search || search(conv))) all[stageOf(conv)]?.push(conv);
+    }
     const recent = (c: ViewConversation) => rank.current.get(c.id) ?? c.lastActivityAt;
     const pos = (id: string) => cards[id]?.card?.position ?? 0;
     const lanes: Record<string, ViewConversation[]> = {};
     const counts: Record<string, number> = {};
     for (const [id, lane] of Object.entries(all)) {
       counts[id] = lane.length;
-      lanes[id] = pageLane(lane, filtering ? lane.length : (limits[id] ?? LANE_PAGE), recent, pos);
+      lanes[id] = pageLane(lane, filtering || search ? lane.length : (limits[id] ?? LANE_PAGE), recent, pos);
     }
     return { lanes, counts };
-  }, [stages, conversations, cards, stageOf, limits, filtering, todosOf]);
+  }, [stages, conversations, cards, stageOf, limits, filtering, search, todosOf]);
 
   // Read each shown card once, and every card short of the last stage for its to-dos;
   // pushes re-read the cards they name.
@@ -1050,6 +1056,25 @@ function Board({
       }
     },
     [cards, pending, lanes, stages, first, folder.name, conversations, stageOf],
+  );
+
+  // Filed in the other board's first stage, then recorded there, so the old board's tags
+  // and blockers are dropped; it leaves this board's lanes once the folder update arrives.
+  const moveToBoard = useCallback(
+    async (id: string, board: string) => {
+      const to = boards.find((b) => b.id === board);
+      if (!to?.first) return;
+      const ok =
+        (await moveToFolder(id, to.first).catch(() => false)) &&
+        (await conversationApi("kanban", id, "card", { method: "PUT", json: { column: to.first } })
+          .then((r) => r.ok)
+          .catch(() => false));
+      if (!live.current) return;
+      if (!ok) return setError("Could not move the card to that board. Try again.");
+      setError(null);
+      void send(id, `I moved this card from the "${folder.name}" board to the "${to.name}" board.`);
+    },
+    [boards, folder.name],
   );
 
   // The user's move is never gated, but a move past prompt gates (e.g. the tests) asks
@@ -1353,6 +1378,11 @@ function Board({
       {filtering && todos.length === 0 && (
         <p data-testid="kanban-for-you-empty" className="px-4 pt-2 text-xs text-muted-foreground">
           Nothing on this board is waiting on you.
+        </p>
+      )}
+      {search && !(filtering && todos.length === 0) && Object.values(counts).every((n) => n === 0) && (
+        <p data-testid="kanban-search-empty" className="px-4 pt-2 text-xs text-muted-foreground">
+          No cards match the sidebar search.
         </p>
       )}
       {error && (
@@ -2006,6 +2036,9 @@ function Board({
                   updated={updatedLine(cards[openConv.id]?.card)}
                   board={order}
                   move={(column) => requestMove(openConv.id, column)}
+                  boards={boards}
+                  boardId={folder.id}
+                  moveToBoard={(board) => void moveToBoard(openConv.id, board)}
                   open={openConversation}
                   changed={() => load([openConv.id])}
                   tagField={

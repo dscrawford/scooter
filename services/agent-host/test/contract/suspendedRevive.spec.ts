@@ -16,7 +16,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   createSessionManager,
   shortId,
-  type SandboxProvisioner,
+  type WorkspaceProvisioner,
   type SessionManager,
 } from "../../src/session/manager.js";
 import { createFileConversationStore } from "../../src/session/fileStore.js";
@@ -25,7 +25,7 @@ import type { AguiEvent } from "../../src/bridge.js";
 import type { SessionId } from "../../src/types.js";
 import { removeRoot, trackWrites } from "../support/tempRoot.js";
 
-const fakeProvisioner = (): SandboxProvisioner => ({
+const fakeProvisioner = (): WorkspaceProvisioner => ({
   create: vi.fn(async (id) => ({ name: `conv-${id}`, namespace: "ns" })),
   suspend: vi.fn(async () => {}),
   resume: vi.fn(async (ref) => ref),
@@ -52,9 +52,12 @@ function makeFakeBridge(onEmit: (e: AguiEvent) => void) {
     async stop() {
       this.started = false;
     },
-    async prompt(input: { text: string }) {
+    async prompt(input: { id?: string; text: string }) {
       this.prompts.push(input.text);
-      emit({ type: "TEXT_MESSAGE_CONTENT", messageId: `u-${this.prompts.length}`, delta: input.text } as AguiEvent);
+      // Logs the user turn under the prompt's id, as the real bridge does.
+      const messageId = input.id ?? `u-${this.prompts.length}`;
+      emit({ type: "TEXT_MESSAGE_START", messageId, role: "user" } as AguiEvent);
+      emit({ type: "TEXT_MESSAGE_CONTENT", messageId, delta: input.text } as AguiEvent);
     },
     /** Mirrors the real bridge's external-interrupt shape (the AWS approval). */
     raiseInterrupt(id: string, message: string) {
@@ -68,7 +71,7 @@ function makeFakeBridge(onEmit: (e: AguiEvent) => void) {
       } as unknown as AguiEvent);
     },
     /** Test-settable stand-in for the real bridge's in-memory run queue. */
-    queued: [] as Array<{ text: string; priority: number }>,
+    queued: [] as Array<{ id?: string; text: string; priority: number }>,
     drainQueue() {
       const out = this.queued;
       this.queued = [];
@@ -276,31 +279,31 @@ describe("post-revive interrupt durability (reload survival)", () => {
 });
 
 describe("broker-shaped AWS request against a recovered conversation", () => {
-  // The broker addresses a conversation only by the key in its sandbox SA name, so the host must resolve it even after a suspend.
+  // The broker addresses a conversation only by the key in its workspace SA name, so the host must resolve it even after a suspend.
   // An older conversation, recorded with the short-hash Sandbox it was created in.
   const legacyMeta = (id: string) => ({
     id: id as SessionId, threadId: id as never, title: "t", createdAt: 1, lastActivityAt: 1,
     sandboxRef: `conv-${shortId(id)}`,
   });
 
-  it("getBySandboxKey still resolves a SUSPENDED conversation (the broker's only handle)", async () => {
+  it("getByWorkspaceKey still resolves a SUSPENDED conversation (the broker's only handle)", async () => {
     const root = mkdtempSync(join(tmpdir(), "susp-key-"));
     try {
       const { sessions } = harness(root);
       const conv = await sessions.start("thread-broker-1");
       await sessions.suspend(conv.id);
 
-      const found = await sessions.getBySandboxKey("thread-broker-1");
+      const found = await sessions.getByWorkspaceKey("thread-broker-1");
       expect(
         found?.id,
-        "the broker addresses the conversation ONLY by its sandbox key — a suspend must not orphan it",
+        "the broker addresses the conversation ONLY by its workspace key — a suspend must not orphan it",
       ).toBe(conv.id);
     } finally {
       await removeRoot(root);
     }
   });
 
-  it("getBySandboxKey resolves after a REVIVE too (the id-space must not shift)", async () => {
+  it("getByWorkspaceKey resolves after a REVIVE too (the id-space must not shift)", async () => {
     const root = mkdtempSync(join(tmpdir(), "susp-key-2-"));
     try {
       const { sessions } = harness(root);
@@ -308,7 +311,7 @@ describe("broker-shaped AWS request against a recovered conversation", () => {
       await sessions.suspend(conv.id);
       await sessions.revive(conv.id);
 
-      const found = await sessions.getBySandboxKey("thread-broker-2");
+      const found = await sessions.getByWorkspaceKey("thread-broker-2");
       expect(found?.id).toBe(conv.id);
       expect(found?.status, "a revived conversation must present as running").toBe("running");
     } finally {
@@ -322,7 +325,7 @@ describe("broker-shaped AWS request against a recovered conversation", () => {
       const { store, sessions } = harness(root);
       await store.saveMeta!(legacyMeta("legacy-1"));
 
-      const found = await sessions.getBySandboxKey(shortId("legacy-1"));
+      const found = await sessions.getByWorkspaceKey(shortId("legacy-1"));
       expect(found?.id).toBe("legacy-1");
       expect(found?.sandbox.name).toBe(`conv-${shortId("legacy-1")}`);
     } finally {
@@ -339,17 +342,17 @@ describe("broker-shaped AWS request against a recovered conversation", () => {
       await store.saveMeta!(legacyMeta("legacy-Aa"));
       await store.saveMeta!(legacyMeta("legacy-BB"));
 
-      expect(await sessions.getBySandboxKey(shortId("legacy-Aa"))).toBeUndefined();
+      expect(await sessions.getByWorkspaceKey(shortId("legacy-Aa"))).toBeUndefined();
     } finally {
       await removeRoot(root);
     }
   });
 
-  it("refuses to start a conversation whose id cannot name a sandbox", async () => {
+  it("refuses to start a conversation whose id cannot name a workspace", async () => {
     const root = mkdtempSync(join(tmpdir(), "susp-key-bad-"));
     try {
       const { sessions } = harness(root);
-      await expect(sessions.start("Not_A_Name")).rejects.toThrow(/cannot name a sandbox/);
+      await expect(sessions.start("Not_A_Name")).rejects.toThrow(/cannot name a workspace/);
     } finally {
       await removeRoot(root);
     }
@@ -486,7 +489,7 @@ describe("in-flight replay is DEDUPED against the durable log", () => {
       } as AguiEvent);
       await store.flush?.(conv.id);
 
-      bridges.get(conv.id)!.queued = [{ text: "cut off mid-run", priority: 0 }];
+      bridges.get(conv.id)!.queued = [{ id: "u-inflight", text: "cut off mid-run", priority: 0 }];
       await sessions.suspend(conv.id);
       await sessions.revive(conv.id);
 
@@ -547,6 +550,96 @@ describe("in-flight replay is DEDUPED against the durable log", () => {
         bridges.get(conv.id)!.prompts.filter((p) => p === "never started"),
         "a message that never ran MUST still be replayed",
       ).toHaveLength(1);
+    } finally {
+      await removeRoot(root);
+    }
+  });
+});
+
+describe("replay dedupes by message id, not text", () => {
+  it("replays a second \"yes\" after an earlier \"yes\" already ran", async () => {
+    const root = mkdtempSync(join(tmpdir(), "susp-repeat-"));
+    try {
+      const { store, sessions, bridges } = harness(root);
+      const conv = await sessions.start("thread-repeat");
+      // The first "yes" is a finished turn in the log.
+      await store.appendEvent(conv.id as SessionId, { type: "TEXT_MESSAGE_START", messageId: "u-first", role: "user" } as unknown as AguiEvent);
+      await store.appendEvent(conv.id as SessionId, { type: "TEXT_MESSAGE_CONTENT", messageId: "u-first", delta: "yes" } as AguiEvent);
+      await store.flush?.(conv.id);
+
+      bridges.get(conv.id)!.queued = [{ id: "u-second", text: "yes", priority: 0 }];
+      await sessions.suspend(conv.id);
+      await sessions.revive(conv.id);
+
+      expect(
+        bridges.get(conv.id)!.prompts.filter((p) => p === "yes"),
+        "a repeated message is a new message and must still run",
+      ).toHaveLength(1);
+    } finally {
+      await removeRoot(root);
+    }
+  });
+});
+
+describe("a prompt that arrives while suspend() is closing the bridge", () => {
+  it("runs on the revived bridge instead of vanishing with the closing one", async () => {
+    const root = mkdtempSync(join(tmpdir(), "susp-arrival-"));
+    try {
+      const store = trackWrites(root, createFileConversationStore(root));
+      const bridges: Array<ReturnType<typeof makeFakeBridge>> = [];
+      let release!: () => void;
+      const podStopped = new Promise<void>((r) => (release = r));
+      const provisioner = fakeProvisioner();
+      let suspending = false;
+      provisioner.suspend = vi.fn(async () => {
+        if (suspending) await podStopped;
+      });
+      const sessions = createSessionManager({
+        provisioner,
+        store,
+        bridgeFactory: () => {
+          const b = makeFakeBridge(() => {});
+          bridges.push(b);
+          return b as never;
+        },
+      });
+      const conv = await sessions.start("thread-arrival");
+      const closing = bridges[0];
+
+      suspending = true;
+      const suspended = sessions.suspend(conv.id);
+      await vi.waitFor(() => expect(provisioner.suspend).toHaveBeenCalled());
+      // The bridge is stopped but still attached while the pod stops.
+      const sent = sessions.enqueueByThread("thread-arrival" as never, "sent mid-suspend");
+      release();
+      await suspended;
+      await sent;
+
+      expect(closing.prompts, "the closing bridge must not take the prompt").not.toContain("sent mid-suspend");
+      await vi.waitFor(() => expect(bridges.at(-1)!.prompts).toContain("sent mid-suspend"));
+    } finally {
+      await removeRoot(root);
+    }
+  });
+});
+
+describe("a prompt saved on arrival and drained again by suspend()", () => {
+  it("is replayed once, not once per save", async () => {
+    const root = mkdtempSync(join(tmpdir(), "susp-once-"));
+    try {
+      const { sessions, bridges } = harness(root);
+      const conv = await sessions.start("thread-once");
+      const first = bridges.get(conv.id)!;
+      // The prompt waits in the bridge's queue instead of running.
+      first.prompt = async function (input: { id?: string; text: string }) {
+        this.queued.push({ id: input.id, text: input.text, priority: 0 });
+      };
+      await sessions.enqueueByThread("thread-once" as never, "run me once");
+
+      await sessions.suspend(conv.id);
+      await sessions.revive(conv.id);
+
+      expect(bridges.get(conv.id)!.prompts.filter((p) => p === "run me once")).toHaveLength(1);
     } finally {
       await removeRoot(root);
     }

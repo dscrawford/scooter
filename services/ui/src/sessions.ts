@@ -37,7 +37,7 @@ export interface Session {
   kind?: "subagent" | "session";
   /** Where a session was started from, e.g. "vscode" or "web"; server-sourced. */
   origin?: string;
-  /** The conversation's sandbox lifecycle state, server-sourced and live via the /conversations/events stream. */
+  /** The conversation's workspace lifecycle state, server-sourced and live via the /conversations/events stream. */
   status?: "running" | "suspended" | "failed" | "ended";
   /** The user renamed this conversation, so the server title is authoritative and the agent's title never overrides it. */
   userTitled?: boolean;
@@ -356,7 +356,7 @@ export const turnDot = (s: Session): TurnDot | undefined => {
   if (s.status === "failed") return "failed";
   // The agent is blocked on the user, which outranks every turn state.
   if (s.awaitingInputAt !== undefined) return "question";
-  // A suspended or ended sandbox cannot be mid-turn, whatever a stale row says.
+  // A suspended or ended workspace cannot be mid-turn, whatever a stale row says.
   const live = s.status === undefined || s.status === "running";
   if (s.runStartedAt !== undefined && live) return "active";
   if (s.lastReplyAt !== undefined && s.lastReplyAt > (s.lastSeenAt ?? 0)) return live ? "unread" : "unread-idle";
@@ -820,7 +820,7 @@ function matchesProviders(s: Session, providers: LinkProvider[]): boolean {
 }
 
 /** Whether the title or any linked resource's name or url contains the query, case-insensitively. */
-function matchesQuery(s: Session, q: string): boolean {
+export function matchesQuery(s: Pick<Session, "title" | "links">, q: string): boolean {
   const needle = q.trim().toLowerCase();
   if (!needle) return true;
   if (s.title.toLowerCase().includes(needle)) return true;

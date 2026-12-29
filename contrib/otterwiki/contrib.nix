@@ -147,7 +147,7 @@ in
 
     config = {
       src = ./.;
-      sandbox.module = ./sandbox.nix;
+      workspace.module = ./workspace.nix;
       services.broker = {
         enable = true;
         env = lib.mkIf config.server.enable {
@@ -160,6 +160,7 @@ in
       };
 
       skills."otterwiki.md" = ./skills/otterwiki.md;
+      skills."otterwiki-designs.md" = ./skills/otterwiki-designs.md;
 
       # A deployment may tighten these, never loosen them.
       permissions = {

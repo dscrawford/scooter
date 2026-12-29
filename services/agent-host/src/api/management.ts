@@ -1,6 +1,6 @@
 /**
  * Management API: the REST surface around the SessionManager (conversation CRUD,
- * lifecycle, history, approvals, sandbox services). The AG-UI streaming endpoint
+ * lifecycle, history, approvals, workspace services). The AG-UI streaming endpoint
  * (POST /agui) stays the assistant-ui transport; these routes sit next to it on
  * the same node:http server.
  */
@@ -10,10 +10,9 @@ import { posix } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { createRouter, type Ctx, type JsonResult, type Router, type ResolveUser } from "../http/router.js";
-import { decidable, readInbox, type InboxDeps } from "../session/approvalInbox.js";
 import type { SessionManager, Conversation } from "../session/manager.js";
 import type { ConversationStore, ChecksummedEvent, ConversationLink } from "../session/manager.js";
-import { PLACEHOLDER_TITLE, prefixedPlaceholder, sandboxKey } from "../session/manager.js";
+import { PLACEHOLDER_TITLE, prefixedPlaceholder, workspaceKey } from "../session/manager.js";
 import type { SessionId } from "../types.js";
 import { tailByRuns } from "../session/eventWindow.js";
 import { trimToBoundary } from "../session/eventStore.js";
@@ -36,18 +35,19 @@ import type { NotificationBus } from "../notify/bus.js";
 import type { IdentityRegistry } from "../session/identityRegistry.js";
 import { targetError, type ConversationOwnerLookup, type SchedulerClient } from "../agent/schedulerTools.js";
 import { mountContribApi, type ContribApiDeps } from "./contribApi.js";
+import { mountStateless, type StatelessDeps } from "./stateless.js";
 import { UserSkillError, type UserSkill, type UserSkillStore } from "../session/userSkillStore.js";
-import type { SandboxResources } from "../session/resources.js";
+import type { WorkspaceResources } from "../session/resources.js";
 import { fitAdvice, fitSummary } from "../session/resourceFit.js";
-import type { SandboxSizePreset } from "../session/resources.js";
+import type { WorkspaceSizePreset } from "../session/resources.js";
 import type { WorkspaceVolume } from "../session/workspaceVolume.js";
 import { PRIORITY_INTERRUPT, PRIORITY_NORMAL, userAssertionOf, type AguiEvent, type ApproverIdentity, type SessionBridge } from "../bridge.js";
 import { formatError, logger } from "../log.js";
 import type { Grant } from "../grants.js";
 import type { AccessCheck } from "../session/access.js";
 import { isVisibility } from "../session/visibility.js";
-import { serviceUrl, type SandboxOrigins } from "../proxy/sandboxOrigin.js";
-import { createStateHub, sandboxWatcher, type StateHub } from "../session/stateHub.js";
+import { serviceUrl, type WorkspaceOrigins } from "../proxy/workspaceOrigin.js";
+import { createStateHub, workspaceWatcher, type StateHub } from "../session/stateHub.js";
 import { mountStateStream } from "./stateStream.js";
 import { EMPTY_CHECKSUM, chainAll } from "../agui/integrity.js";
 import { DERIVED_SOURCES, HUMAN_TRIGGER_SOURCES, USER_RELAY_SOURCES } from "../acp/remoteAgentRegistry.js";
@@ -66,15 +66,15 @@ export function isWorkspacePath(p: string): boolean {
 }
 const remoteAgentLog = logger("remote-agent");
 
-/** Sources POST /messages refuses, so a sandbox cannot pose as human. */
+/** Sources POST /messages refuses, so a workspace cannot pose as human. */
 const RESERVED_SOURCES: ReadonlySet<string> = new Set(
   [...HUMAN_TRIGGER_SOURCES, ...DERIVED_SOURCES].filter((s) => !USER_RELAY_SOURCES.has(s)),
 );
 
-/** Set by the router's sandbox self-access listener. */
-const SANDBOX_CALLER_HEADER = "x-scooter-caller";
-/** The source given to a sandbox's message that names none. */
-export const SANDBOX_SOURCE = "sandbox";
+/** Set by the router's workspace self-access listener. */
+const WORKSPACE_CALLER_HEADER = "x-scooter-caller";
+/** The source given to a workspace's message that names none. */
+export const WORKSPACE_SOURCE = "sandbox";
 
 /** Longest gap a resume sends before resetting instead. */
 export const RESUME_MAX_EVENTS = 2000;
@@ -144,7 +144,7 @@ function view(c: Conversation, now = Date.now()) {
     kind: c.kind,
     // Where a session was started from, e.g. "vscode" or "web".
     origin: c.origin,
-    // Deleted, with its sandbox and volumes, once its last run ends.
+    // Deleted, with its workspace and volumes, once its last run ends.
     oneshot: c.oneshot,
     // Set by a user rename; the agent's <title> does not override it.
     userTitled: c.userTitled ?? false,
@@ -244,10 +244,10 @@ export interface ManagementDeps {
   resourceLookup?: { lookup(conversationId: string, source: string): Promise<unknown | undefined> };
   /** The broker-MCP proxy handler; absent when the broker or the conversation-token secret is not configured. */
   brokerMcpHandler?: (req: IncomingMessage, res: ServerResponse, body: unknown) => Promise<void>;
-  /** The sandbox-MCP proxy, per server name; absent without a sandbox or token secret. */
-  sandboxMcpHandler?: (req: IncomingMessage, res: ServerResponse, body: unknown, name: string) => Promise<void>;
-  /** goose's sandbox-routed shell and file tools; absent without a token secret. */
-  sandboxToolsHandler?: (req: IncomingMessage, res: ServerResponse, body: unknown) => Promise<void>;
+  /** The workspace-MCP proxy, per server name; absent without a workspace or token secret. */
+  workspaceMcpHandler?: (req: IncomingMessage, res: ServerResponse, body: unknown, name: string) => Promise<void>;
+  /** goose's workspace-routed shell and file tools; absent without a token secret. */
+  workspaceToolsHandler?: (req: IncomingMessage, res: ServerResponse, body: unknown) => Promise<void>;
   /** Upload caps served to the UI in /whoami's `limits` block (scooter.uploads). */
   uploadLimits?: { maxFileBytes: number; maxFilesPerMessage: number };
   /** Unfiled conversations' idle lifetime in hours, 0 forever; for /whoami. */
@@ -264,10 +264,10 @@ export interface ManagementDeps {
   authEnforced?: boolean;
   /** In-pod web-service registry powering the UI Services panel; absent in fake/local mode. */
   webServices?: WebServiceRegistry;
-  /** Whether a running conversation's sandbox is ready; defaults to webServices, else never. */
-  sandboxReady?: (id: string) => Promise<boolean>;
-  /** Per-conversation service origins (SANDBOX_DOMAIN); absent keeps services under /c/<id>/. */
-  sandboxOrigins?: SandboxOrigins;
+  /** Whether a running conversation's workspace is ready; defaults to webServices, else never. */
+  workspaceReady?: (id: string) => Promise<boolean>;
+  /** Per-conversation service origins (WORKSPACE_DOMAIN); absent keeps services under /c/<id>/. */
+  workspaceOrigins?: WorkspaceOrigins;
   /** Who wrote each conversation's text, served to the broker; absent omits `authors`, which it reads as tainted. */
   authorStore?: AuthorStore;
   /** Spawns sessions within subagent limits; absent, sessions routes 501. */
@@ -292,8 +292,6 @@ export interface ManagementDeps {
   scheduler?: SchedulerClient;
   /** Owner lookup for task targets; absent refuses any target. */
   conversationOwner?: ConversationOwnerLookup;
-  /** The Needs attention page's broker lists; absent means the page is empty. */
-  approvalInbox?: InboxDeps;
   /** Personal-skills store for the settings page's CRUD, always scoped to the caller; absent (no agent_host DSN) means the routes report it unconfigured. */
   userSkills?: UserSkillStore;
   /** The deployment's hooks, listed on the settings page. */
@@ -308,24 +306,26 @@ export interface ManagementDeps {
   userThemes?: UserThemeStore;
   /** The /contrib-api relay for contrib settings tabs; absent means the routes are not mounted. */
   contribApi?: ContribApiDeps;
+  /** Routes any replica serves without the session map. */
+  stateless?: StatelessDeps;
   /** Absent builds one with the built-in `sandbox` watcher. */
   stateHub?: StateHub;
   /** The deployment skills' names, so the settings form can warn that a personal skill of the same name replaces one. */
   builtinSkillNames?: () => string[];
   /** Summarize older turns and continue on summary+recent; null when too short to compact, throws on summarizer failure. */
   compact?: (conversationId: string) => Promise<{ summarizedTurns: number; keptRuns: number } | null>;
-  /** The conversation's current sandbox resource requests/limits; wired only on the broker path. */
-  sandboxResources?: (conversationId: string) => Promise<SandboxResources | undefined>;
+  /** The conversation's current workspace resource requests/limits; wired only on the broker path. */
+  workspaceResources?: (conversationId: string) => Promise<WorkspaceResources | undefined>;
   /** The /workspace claim's size; absent without k8s. */
   workspaceVolume?: (conversationId: string) => Promise<WorkspaceVolume | undefined>;
-  /** The named sandbox size presets and the default preset name; wired only on the broker path. */
-  sandboxSizes?: () => Promise<{ sizes: Record<string, SandboxSizePreset>; default: string | null }>;
+  /** The named workspace size presets and the default preset name; wired only on the broker path. */
+  workspaceSizes?: () => Promise<{ sizes: Record<string, WorkspaceSizePreset>; default: string | null }>;
   /** Record a named size preset for a conversation, rejecting unknown names; absent means the route reports 501. */
-  setSandboxSize?: (conversationId: string, size: string) => Promise<void>;
-  /** Write a base64 file into the sandbox at `dir`/<name>; absent in fake mode. */
-  writeSandboxFile?: (conversationId: string, file: { dir: string; name: string; data: string }) => Promise<string>;
-  /** Read a sandbox file as base64; absent in fake mode. */
-  readSandboxFile?: (conversationId: string, path: string) => Promise<{ data: string } | { error: string }>;
+  setWorkspaceSize?: (conversationId: string, size: string) => Promise<void>;
+  /** Write a base64 file into the workspace at `dir`/<name>; absent in fake mode. */
+  writeWorkspaceFile?: (conversationId: string, file: { dir: string; name: string; data: string }) => Promise<string>;
+  /** Read a workspace file as base64; absent in fake mode. */
+  readWorkspaceFile?: (conversationId: string, path: string) => Promise<{ data: string } | { error: string }>;
   /** Bring-your-own-Claude support for the Settings "Connect your Claude agent" section; absent when REMOTE_AGENT_JOIN_SECRET is unset, so the UI hides it. */
   remoteAgent?: {
     /** Mint a fresh owner-bound join token plus the docker one-liner; async because the session is minted on the controller. */
@@ -513,19 +513,19 @@ export function createManagementApi(deps: ManagementDeps): Router {
     return true;
   };
 
-  const sandboxReady =
-    deps.sandboxReady ?? (deps.webServices ? (id: string) => deps.webServices!.ready(id) : async () => false);
+  const workspaceReady =
+    deps.workspaceReady ?? (deps.webServices ? (id: string) => deps.webServices!.ready(id) : async () => false);
 
   // Probes start only once a tab subscribes.
   const stateHub =
     deps.stateHub ??
     createStateHub([
-      sandboxWatcher({
+      workspaceWatcher({
         status: async (id) => sessions.get(id)?.status ?? "unknown",
         ready: async (id) => {
           // Refreshing may find the pod gone; the next tick reports it.
-          await sessions.refreshSandbox?.(id as SessionId);
-          return sandboxReady(id);
+          await sessions.refreshWorkspace?.(id as SessionId);
+          return workspaceReady(id);
         },
         services: (id) => listWebServices(id),
       }),
@@ -541,9 +541,9 @@ export function createManagementApi(deps: ManagementDeps): Router {
       const opts = { history: ctx.req.method === "GET" && HISTORY_ROUTE.test(ctx.req.url ?? "") };
       try {
         let verdict = await check(id, ctx.req, ctx.user, opts);
-        // The broker addresses conversations by their sandbox key.
+        // The broker addresses conversations by their workspace key.
         if (verdict === "unknown") {
-          const conv = await sessions.getBySandboxKey(id);
+          const conv = await sessions.getByWorkspaceKey(id);
           if (conv) verdict = await check(conv.id, ctx.req, ctx.user, opts);
         }
         return verdict === "deny" ? { status: 404, json: { error: "not found" } } : undefined;
@@ -577,34 +577,41 @@ export function createManagementApi(deps: ManagementDeps): Router {
     r.get("/broker-mcp", route as never);
   }
 
-  // goose's shell and file tools, run in the conversation's sandbox.
-  if (deps.sandboxToolsHandler) {
-    const tools = deps.sandboxToolsHandler;
+  // goose's shell and file tools, run in the conversation's workspace.
+  if (deps.workspaceToolsHandler) {
+    const tools = deps.workspaceToolsHandler;
     const route = async (ctx: { req: IncomingMessage; res: ServerResponse; body: <T>() => Promise<T> }) => {
       const body = await ctx.body<unknown>().catch(() => undefined);
       await tools(ctx.req, ctx.res, body);
     };
-    r.post("/sandbox-tools-mcp", route as never);
-    r.get("/sandbox-tools-mcp", route as never);
+    r.post("/workspace-tools-mcp", route as never);
+    r.get("/workspace-tools-mcp", route as never);
   }
 
   // MCP servers declared in the conversation's own pod.
-  if (deps.sandboxMcpHandler) {
-    const proxy = deps.sandboxMcpHandler;
+  if (deps.workspaceMcpHandler) {
+    const proxy = deps.workspaceMcpHandler;
     const route = async (ctx: { req: IncomingMessage; res: ServerResponse; params: Record<string, string>; body: <T>() => Promise<T> }) => {
       const body = ctx.req.method === "POST" ? await ctx.body<unknown>().catch(() => undefined) : undefined;
       await proxy(ctx.req, ctx.res, body, ctx.params.name);
     };
-    r.post("/sandbox-mcp/:name", route as never);
-    r.get("/sandbox-mcp/:name", route as never);
+    r.post("/workspace-mcp/:name", route as never);
+    r.get("/workspace-mcp/:name", route as never);
     // MCP clients end a session with DELETE.
-    r.del("/sandbox-mcp/:name", route as never);
+    r.del("/workspace-mcp/:name", route as never);
   }
 
   /** Whether the caller is in the built-in `admin` role. */
   const isAdmin = async (user: { id: string; email?: string; anonymous: boolean }): Promise<boolean> =>
     deps.roles ? deps.roles.isIn(user, ADMIN_ROLE) : false;
   const forbidden = { status: 403, json: { error: "admins only" } };
+
+  // Service-only routes: links, approval cards, resource map, email lookup.
+  const fromService = async (req: IncomingMessage): Promise<boolean> => {
+    if (!deps.authEnforced) return true;
+    return deps.serviceCaller ? deps.serviceCaller(req).catch(() => false) : false;
+  };
+  const serviceOnly = { status: 403, json: { error: "only a platform service may call this" } };
 
   // The caller per the trusted ingress identity header (anonymous when none).
   r.get("/whoami", async (ctx) => ({
@@ -680,9 +687,9 @@ export function createManagementApi(deps: ManagementDeps): Router {
     }
   });
 
-  // Reverse identity lookup for the webhooks service: the Scooter user id for an exact
-  // email, 404 otherwise.
+  // Exact-email reverse lookup, for a platform service or an admin.
   r.get("/users/by-email", async (ctx) => {
+    if (!(await fromService(ctx.req)) && !(await isAdmin(ctx.user))) return serviceOnly;
     const email = (ctx.query.get("email") ?? "").trim();
     if (!email) return { status: 400, json: { error: "email required" } };
     const match = deps.identityStore ? await deps.identityStore.getByEmail(email).catch(() => undefined) : undefined;
@@ -811,8 +818,8 @@ export function createManagementApi(deps: ManagementDeps): Router {
     // Hydrate-if-absent (read-only) so a reconnect after a pod move resolves instead of 404ing.
     let conv = sessions.get(ctx.params.id);
     if (!conv && (await sessions.ensureReadable(ctx.params.id))) conv = sessions.get(ctx.params.id);
-    // The broker's OwnerResolver asks by the sandbox key.
-    conv ??= await sessions.getBySandboxKey(ctx.params.id);
+    // The broker's OwnerResolver asks by the workspace key.
+    conv ??= await sessions.getByWorkspaceKey(ctx.params.id);
     if (!conv) return { status: 404, json: { error: "not found" } };
     // Star, title and visibility may be written elsewhere; serve the durable values.
     await sessions.refreshRouterMeta(conv.id).catch(() => {});
@@ -842,14 +849,14 @@ export function createManagementApi(deps: ManagementDeps): Router {
 
   r.del("/conversations/:id", async (ctx) => {
     // Hydrate-if-absent so a DELETE routed to a pod not holding the conversation still
-    // destroys it instead of leaking the sandbox.
+    // destroys it instead of leaking the workspace.
     let conv = sessions.get(ctx.params.id);
     if (!conv && (await sessions.ensureReadable(ctx.params.id))) conv = sessions.get(ctx.params.id);
     if (!conv) return { status: 404, json: { error: "not found" } };
     // A starred conversation is protected from deletion; the caller must unstar first.
     await sessions.refreshRouterMeta(conv.id);
     if (sessions.get(conv.id)?.starred) return { status: 409, json: { error: "conversation is starred; unstar before deleting" } };
-    // Before end(), which forgets the grants' sandbox key.
+    // Before end(), which forgets the grants' workspace key.
     await deps.grants?.revokeConversation(conv.id);
     await sessions.end(ctx.params.id);
     return { status: 204, json: null };
@@ -955,15 +962,15 @@ export function createManagementApi(deps: ManagementDeps): Router {
     return { json: view(sessions.get(ctx.params.id)!) };
   });
 
-  // Restarts the sandbox; 409 while another run uses it.
+  // Restarts the workspace; 409 while another run uses it.
   r.post("/conversations/:id/restart", async (ctx) => {
-    if (!sessions.restartSandbox) return { status: 501, json: { error: "sandbox restart unavailable" } };
+    if (!sessions.restartWorkspace) return { status: 501, json: { error: "workspace restart unavailable" } };
     if (!sessions.get(ctx.params.id)) await sessions.ensureReadable(ctx.params.id);
     const { conv, error } = mutableFor(ctx.params.id, ctx.user);
     if (error === 404) return { status: 404, json: { error: "not found" } };
     if (error === 403) return { status: 403, json: { error: "not your conversation" } };
     try {
-      const result = await sessions.restartSandbox(conv!.id as SessionId);
+      const result = await sessions.restartWorkspace(conv!.id as SessionId);
       stateHub.nudge(conv!.id);
       return { json: result };
     } catch (e) {
@@ -1017,15 +1024,15 @@ export function createManagementApi(deps: ManagementDeps): Router {
     // Interrupts at the next tool-call boundary: queued until the run ends, it would land out of order.
     // 202 once queued, not once the run ends: a caller that gave up waiting on a long turn
     // would resend a message the agent already has.
-    // A sandbox's message always carries a non-human source.
-    const fromSandbox = ctx.req.headers[SANDBOX_CALLER_HEADER] === "sandbox";
-    const source = body.source || (fromSandbox ? SANDBOX_SOURCE : undefined);
+    // A workspace's message always carries a non-human source.
+    const fromWorkspace = ctx.req.headers[WORKSPACE_CALLER_HEADER] === "sandbox";
+    const source = body.source || (fromWorkspace ? WORKSPACE_SOURCE : undefined);
     await recordSteering(ctx.params.id, ctx.req, ctx.user);
     await sessions.enqueueByThread(ctx.params.id, body.text, source, PRIORITY_INTERRUPT);
     return { status: 202, json: { ok: true } };
   });
 
-  // Sandbox scripts publish here; the first event subscribes the conversation.
+  // Workspace scripts publish here; the first event subscribes the conversation.
   r.post("/conversations/:id/notifications", async (ctx) => {
     if (!deps.notify) return { status: 501, json: { error: "notifications unavailable" } };
     const body = await ctx.body<{ topic?: unknown; title?: unknown; body?: unknown; resource?: unknown; data?: unknown; dedupe_key?: unknown }>();
@@ -1056,7 +1063,7 @@ export function createManagementApi(deps: ManagementDeps): Router {
       title: body.title.slice(0, 300),
       body: ((body.body as string | undefined) ?? "").slice(0, 20_000),
       data: (body.data as Record<string, unknown> | undefined) ?? {},
-      // Per conversation, so sandboxes can't suppress each other's events.
+      // Per conversation, so workspaces can't suppress each other's events.
       ...(body.dedupe_key ? { dedupeKey: `${conv.id}:${body.dedupe_key as string}` } : {}),
     });
     return { status: 202, json: { ok: true, duplicate: !added } };
@@ -1127,7 +1134,7 @@ export function createManagementApi(deps: ManagementDeps): Router {
     if (error === 404) return { status: 404, json: { error: "not found" } };
     if (error === 403) return { status: 403, json: { error: "not your conversation" } };
     if (conv!.parentId) return { status: 400, json: { error: "a session's parent must be a top-level conversation" } };
-    if (conv!.status !== "running") return { status: 409, json: { error: "the sandbox is not running; resume the conversation first" } };
+    if (conv!.status !== "running") return { status: 409, json: { error: "the workspace is not running; resume the conversation first" } };
     // A prefixed title already names its origin, as VS Code's does.
     const origin = (body.origin ?? body.titlePrefix) as string | undefined;
     try {
@@ -1463,33 +1470,6 @@ export function createManagementApi(deps: ManagementDeps): Router {
     return { json: { answered: true } };
   });
 
-  // The Needs attention page: requests across conversations, so no per-conversation access check;
-  // the broker lists only what this user owns or may decide.
-  r.get("/approval-inbox", async (ctx) => {
-    if (ctx.user.anonymous) return { status: 403, json: { error: "sign in to see your approvals" } };
-    if (!deps.approvalInbox) return { json: { requests: [], unavailable: [] } };
-    return { json: await readInbox(deps.approvalInbox, approverOf(ctx)) };
-  });
-
-  r.post("/approval-inbox/:contrib/:requestId", async (ctx) => {
-    if (ctx.user.anonymous) return { status: 403, json: { error: "sign in to answer approvals" } };
-    if (!deps.approvalInbox) return { status: 404, json: { error: "no approvals inbox" } };
-    const body = await ctx.body<{ optionId?: unknown; result?: unknown }>();
-    if (typeof body.optionId !== "string" || !body.optionId) return { status: 400, json: { error: "optionId required" } };
-    const approver = approverOf(ctx);
-    const found = await decidable(deps.approvalInbox, approver, ctx.params.contrib, ctx.params.requestId);
-    if (!("entry" in found)) return { status: found.status, json: { error: found.error } };
-    const payload = { optionId: body.optionId, ...(body.result !== undefined ? { result: body.result } : {}) };
-    // The card's interrupt id is its request id, so this closes it in the conversation too.
-    const outcome = await deps.answerInterrupt(
-      found.entry.conversation!.id as SessionId,
-      { interruptId: ctx.params.requestId, status: "resolved", payload },
-      approver,
-    );
-    if (!outcome.ok) return { status: 409, json: { error: outcome.reason ?? "no longer awaiting an answer" } };
-    return { json: { answered: true } };
-  });
-
   // Whether the current viewer may act on this request, per viewer since one interrupt is
   // seen by many users; anonymous users can never approve.
   r.get("/conversations/:id/approvals/:contrib/:requestId/can-approve", async (ctx) => {
@@ -1501,7 +1481,7 @@ export function createManagementApi(deps: ManagementDeps): Router {
       .catch((): CanApproveAnswer => ({ canApprove: false, reason: "error" })); // fail closed (greyed) on any error
     // A request the contrib no longer has cannot be answered, so its card goes for everyone.
     if (answer.pending === false) {
-      const conv = sessions.get(ctx.params.id) ?? (await sessions.getBySandboxKey(ctx.params.id));
+      const conv = sessions.get(ctx.params.id) ?? (await sessions.getByWorkspaceKey(ctx.params.id));
       if (conv) {
         await withdrawApproval(conv.id as SessionId, ctx.params.requestId, ctx.params.contrib).catch((err) =>
           log.warn("withdrawing a stale approval failed", { conversation_id: conv.id, error: formatError(err) }),
@@ -1533,23 +1513,16 @@ export function createManagementApi(deps: ManagementDeps): Router {
   // External resource links (the GitHub PR / Slack thread a conversation came from): the
   // webhooks service POSTs them on create and the UI GETs them.
 
-  // Links, approval cards and the resource map are service-only.
-  const fromService = async (req: IncomingMessage): Promise<boolean> => {
-    if (!deps.authEnforced) return true;
-    return deps.serviceCaller ? deps.serviceCaller(req).catch(() => false) : false;
-  };
-  const serviceOnly = { status: 403, json: { error: "only a platform service may call this" } };
-
-  // Accepts a conversation id or the broker's sandbox key.
+  // Accepts a conversation id or the broker's workspace key.
   const resolveConvId = async (id: string): Promise<string | null> => {
-    const conv = sessions.get(id) ?? (await sessions.getBySandboxKey(id));
+    const conv = sessions.get(id) ?? (await sessions.getByWorkspaceKey(id));
     return conv?.id ?? null;
   };
   // resolveConvId plus a refresh of a hydrated entry's Sandbox ref, for the routes that exec into
-  // the pod: a stale placeholder ref reads as "no services" and "suspended" on a running sandbox.
+  // the pod: a stale placeholder ref reads as "no services" and "suspended" on a running workspace.
   const resolveLiveConvId = async (id: string): Promise<string | null> => {
     const convId = await resolveConvId(id);
-    if (convId) await sessions.refreshSandbox?.(convId as SessionId);
+    if (convId) await sessions.refreshWorkspace?.(convId as SessionId);
     return convId;
   };
 
@@ -1644,9 +1617,9 @@ export function createManagementApi(deps: ManagementDeps): Router {
     return { status: 201, json: { ok: true } };
   });
 
-  // Contribs run outside the sandbox, so file I/O for them goes through here.
+  // Contribs run outside the workspace, so file I/O for them goes through here.
   r.post("/conversations/:id/files", async (ctx) => {
-    if (!deps.writeSandboxFile) return { status: 501, json: { error: "sandbox file writes unavailable" } };
+    if (!deps.writeWorkspaceFile) return { status: 501, json: { error: "workspace file writes unavailable" } };
     const id = await resolveLiveConvId(ctx.params.id);
     if (!id) return { status: 404, json: { error: "not found" } };
     const body = await ctx.body<{ dir?: string; name?: string; data?: string }>();
@@ -1655,23 +1628,23 @@ export function createManagementApi(deps: ManagementDeps): Router {
     }
     if (!isWorkspacePath(body.dir)) return { status: 400, json: { error: "dir must be under /workspace" } };
     await recordSteering(id, ctx.req, ctx.user);
-    const path = await deps.writeSandboxFile(id, { dir: body.dir, name: body.name, data: body.data });
+    const path = await deps.writeWorkspaceFile(id, { dir: body.dir, name: body.name, data: body.data });
     return { status: 201, json: { path } };
   });
 
   r.get("/conversations/:id/files", async (ctx) => {
-    if (!deps.readSandboxFile) return { status: 501, json: { error: "sandbox file reads unavailable" } };
+    if (!deps.readWorkspaceFile) return { status: 501, json: { error: "workspace file reads unavailable" } };
     const id = await resolveLiveConvId(ctx.params.id);
     if (!id) return { status: 404, json: { error: "not found" } };
     const path = ctx.query.get("path");
     if (!path) return { status: 400, json: { error: "path required" } };
     if (!isWorkspacePath(path)) return { status: 400, json: { error: "path must be under /workspace" } };
-    const result = await deps.readSandboxFile(id, path);
+    const result = await deps.readWorkspaceFile(id, path);
     if ("error" in result) return { status: 404, json: { error: result.error } };
     return { json: { data: result.data } };
   });
 
-  // Web services (marimo/xterm/vscode) declared in the sandbox and reverse-proxied at
+  // Web services (marimo/xterm/vscode) declared in the workspace and reverse-proxied at
   // /c/<id>/<name>/; the UI Services panel lists and starts them.
 
   // Actual pod readiness: `status` can be "running" while the pod is still
@@ -1683,14 +1656,14 @@ export function createManagementApi(deps: ManagementDeps): Router {
     if (!id || !conv || conv.status !== "running") {
       return { json: { ready: false, status: conv?.status ?? "unknown" } };
     }
-    const ready = await sandboxReady(id).catch(() => false);
+    const ready = await workspaceReady(id).catch(() => false);
     return { json: { ready, status: conv.status } };
   });
 
   mountStateStream(r, {
     hub: stateHub,
     resolve: async (id) => {
-      if (!sessions.get(id) && !(await sessions.getBySandboxKey(id))) await sessions.ensureReadable(id);
+      if (!sessions.get(id) && !(await sessions.getByWorkspaceKey(id))) await sessions.ensureReadable(id);
       return resolveConvId(id);
     },
     fromService,
@@ -1703,13 +1676,13 @@ export function createManagementApi(deps: ManagementDeps): Router {
     const services = (await deps.webServices.list(id, { force })).filter((s) => s.visibleInMenu !== false);
     // One size read for the whole list; absent (fake mode / no broker) leaves every `fit`
     // undefined, which the UI renders as no warning.
-    const size = deps.sandboxResources ? await deps.sandboxResources(id).catch(() => undefined) : undefined;
+    const size = deps.workspaceResources ? await deps.workspaceResources(id).catch(() => undefined) : undefined;
     return Promise.all(
       services.map(async (s) => ({
         name: s.name,
         displayName: s.displayName,
         // The conversation's own services origin when configured, else the main-host path.
-        url: serviceUrl(sessions.get(id)?.threadId ?? id, s.name, deps.sandboxOrigins),
+        url: serviceUrl(sessions.get(id)?.threadId ?? id, s.name, deps.workspaceOrigins),
         running: await deps.webServices!.isRunning(id, s.name).catch(() => false),
         resources: s.resources,
         // `fitShort` fits the card; `fit` is the full sentence shown on hover.
@@ -1730,32 +1703,32 @@ export function createManagementApi(deps: ManagementDeps): Router {
     return { json: { services } };
   });
 
-  // The sandbox's current resource allotment for the Sandbox tab; an absent getter yields
+  // The workspace's current resource allotment for the Sandbox tab; an absent getter yields
   // {resources: null}.
   r.get("/conversations/:id/resources", async (ctx) => {
     const id = await resolveConvId(ctx.params.id);
     if (!id) return { json: { resources: null, pendingRestart: null, workspace: null } };
     // What a restart would pick up; best-effort.
     const [resources, pendingRestart, workspace] = await Promise.all([
-      deps.sandboxResources ? deps.sandboxResources(id).catch(() => undefined) : undefined,
+      deps.workspaceResources ? deps.workspaceResources(id).catch(() => undefined) : undefined,
       sessions.get(id) && sessions.pendingRestart ? sessions.pendingRestart(id as SessionId).catch(() => undefined) : undefined,
       deps.workspaceVolume ? deps.workspaceVolume(id).catch(() => undefined) : undefined,
     ]);
     return { json: { resources: resources ?? null, pendingRestart: pendingRestart ?? null, workspace: workspace ?? null } };
   });
 
-  // The named sandbox size presets and the default preset name; an absent getter yields
+  // The named workspace size presets and the default preset name; an absent getter yields
   // {sizes: {}, default: null}.
-  r.get("/sandbox-sizes", async () => {
-    if (!deps.sandboxSizes) return { json: { sizes: {}, default: null } };
-    const result = (await deps.sandboxSizes().catch(() => ({ sizes: {}, default: null })));
+  r.get("/workspace-sizes", async () => {
+    if (!deps.workspaceSizes) return { json: { sizes: {}, default: null } };
+    const result = (await deps.workspaceSizes().catch(() => ({ sizes: {}, default: null })));
     return { json: result };
   });
 
   // Pick a size preset by name for this conversation (the raw-resources path stays
-  // agent-only), taking effect on the next sandbox restart.
+  // agent-only), taking effect on the next workspace restart.
   r.patch("/conversations/:id/size", async (ctx) => {
-    if (!deps.setSandboxSize) return { status: 501, json: { error: "sandbox sizing unavailable" } };
+    if (!deps.setWorkspaceSize) return { status: 501, json: { error: "workspace sizing unavailable" } };
     // Hydrate-if-absent so a size write against an idle conversation does not 404.
     if (!sessions.get(ctx.params.id)) await sessions.ensureReadable(ctx.params.id);
     // Resizing changes what the cluster reserves, so it follows the same mutableFor gate
@@ -1768,7 +1741,7 @@ export function createManagementApi(deps: ManagementDeps): Router {
       return { status: 400, json: { error: "body must be {size: \"<preset-name>\"}" } };
     }
     try {
-      await deps.setSandboxSize(conv!.id, size.trim());
+      await deps.setWorkspaceSize(conv!.id, size.trim());
     } catch (e) {
       // Surface the broker's validation message (e.g. the available presets) rather than a bare 500.
       return { status: 400, json: { error: (e as Error).message } };
@@ -1844,9 +1817,9 @@ export function createManagementApi(deps: ManagementDeps): Router {
       summary?: string;
     }>();
     if (!body.request_id) return { status: 400, json: { error: "request_id required" } };
-    // The broker sends the sandbox key, not always the id.
+    // The broker sends the workspace key, not always the id.
     const conv =
-      sessions.get(ctx.params.id) ?? (await sessions.getBySandboxKey(ctx.params.id));
+      sessions.get(ctx.params.id) ?? (await sessions.getByWorkspaceKey(ctx.params.id));
     if (!conv) {
       return { status: 404, json: { error: "unknown conversation" } };
     }
@@ -1876,7 +1849,7 @@ export function createManagementApi(deps: ManagementDeps): Router {
   // Withdraws a card another approval superseded.
   r.del("/conversations/:id/approvals/:contrib/:requestId", async (ctx) => {
     if (!(await fromService(ctx.req))) return serviceOnly;
-    const conv = sessions.get(ctx.params.id) ?? (await sessions.getBySandboxKey(ctx.params.id));
+    const conv = sessions.get(ctx.params.id) ?? (await sessions.getByWorkspaceKey(ctx.params.id));
     if (!conv) return { status: 404, json: { error: "unknown conversation" } };
     return { json: { withdrawn: await withdrawApproval(conv.id as SessionId, ctx.params.requestId, ctx.params.contrib) } };
   });
@@ -2215,13 +2188,15 @@ export function createManagementApi(deps: ManagementDeps): Router {
     return { json: next };
   });
 
+  mountStateless(r, deps.stateless ?? {});
+
   // --- Contrib settings-tab API -------------------------------------------------
-  // The broker keys a conversation by its sandbox key.
+  // The broker keys a conversation by its workspace key.
   if (deps.contribApi) {
     mountContribApi(r, {
       conversationKey: async (id) => {
-        const conv = sessions.get(id) ?? (await sessions.getBySandboxKey(id));
-        return conv ? sandboxKey(conv.sandbox.name) : null;
+        const conv = sessions.get(id) ?? (await sessions.getByWorkspaceKey(id));
+        return conv ? workspaceKey(conv.sandbox.name) : null;
       },
       authEnforced: deps.authEnforced,
       ...deps.contribApi,

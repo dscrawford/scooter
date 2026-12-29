@@ -9,31 +9,44 @@ let
   cfg = config.scooter;
   gitIdentityGuard = import ./git-identity-env-guard.nix { inherit lib; };
 
-  # Millicores of a cpu quantity the agent-host accepts ("2" or "500m"); null otherwise.
-  toMillicpu = q:
-    let m = builtins.match "([0-9]+)(m?)" q;
-    in if m == null then null
-    else if lib.elemAt m 1 == "m" then lib.toInt (lib.elemAt m 0)
-    else 1000 * lib.toInt (lib.elemAt m 0);
-  # A `throw` rather than an assertion, because kubenix's module system has no `assertions` option.
-  checkCpuRequest = name: preset:
-    let req = toMillicpu preset.cpuRequest; lim = toMillicpu preset.cpu;
-    in if req == null || lim == null then
-      throw "scooter.sandboxSizes.${name}: cpu \"${preset.cpu}\" and cpuRequest \"${preset.cpuRequest}\" must look like \"2\" or \"500m\"."
-    else if req > lim then
-      throw "scooter.sandboxSizes.${name}: cpuRequest \"${preset.cpuRequest}\" is above cpu \"${preset.cpu}\"; k8s rejects a request above its limit."
-    else preset;
+  # A cpu or memory quantity as a number in its smallest unit (millicores, bytes), or
+  # null when it is not a form the agent-host accepts.
+  quantity = kind: q:
+    let
+      cpu = builtins.match "([0-9]+)(m?)" q;
+      mem = builtins.match "([0-9]+)(Ki|Mi|Gi|Ti|Pi|Ei|K|M|G|T|P|E)?" q;
+      scale = {
+        "" = 1; K = 1000; M = 1000000; G = 1000000000; T = 1000000000000;
+        P = 1000000000000000; E = 1000000000000000000;
+        Ki = 1024; Mi = 1048576; Gi = 1073741824; Ti = 1099511627776;
+        Pi = 1125899906842624; Ei = 1152921504606846976;
+      };
+    in
+    if kind == "cpu" then
+      (if cpu == null then null else lib.toInt (lib.elemAt cpu 0) * (if lib.elemAt cpu 1 == "m" then 1 else 1000))
+    else if mem == null then null
+    else lib.toInt (lib.elemAt mem 0) * scale.${if lib.elemAt mem 1 == null then "" else lib.elemAt mem 1};
 
-  # A preset as a k8s resources block. A GPU renders under its extended-resource name
-  # on both sides, since k8s rejects a GPU request that differs from its limit.
+  # A preset's explicit requests, each checked against its limit. A `throw` rather than
+  # an assertion, because kubenix's module system has no `assertions` option.
+  presetRequests = name: preset:
+    lib.mapAttrs (kind: req:
+      let r = quantity kind req; l = quantity kind preset.${kind};
+      in if r == null || l == null then
+        throw "scooter.workspace.sizes.${name}: ${kind} \"${preset.${kind}}\" and requests.${kind} \"${req}\" must be valid ${kind} quantities."
+      else if r > l then
+        throw "scooter.workspace.sizes.${name}: requests.${kind} \"${req}\" is above ${kind} \"${preset.${kind}}\"; k8s rejects a request above its limit."
+      else req)
+    (lib.filterAttrs (_: v: v != null) preset.requests);
+
+  # A preset as a k8s resources block: cpu and memory are the limits, and each request
+  # defaults to its limit. A GPU renders under its extended-resource name on both
+  # sides, since k8s rejects a GPU request that differs from its limit.
   presetResources = name: preset:
     let
-      gpu = lib.optionalAttrs (preset.gpu != null) { ${cfg.sandboxGpuResource} = toString preset.gpu; };
+      gpu = lib.optionalAttrs (preset.gpu != null) { ${cfg.workspace.gpuResource} = toString preset.gpu; };
       limits = { inherit (preset) cpu memory; } // gpu;
-      requests = limits // lib.optionalAttrs (preset.cpuRequest != null) {
-        cpu = (checkCpuRequest name preset).cpuRequest;
-      };
-    in { inherit requests limits; };
+    in { inherit limits; requests = limits // presetRequests name preset; };
 
   # Every contrib's declaration and deployment half, imported whether or not it is
   # enabled, since `enable` only gates what ships.
@@ -86,8 +99,11 @@ let
 
       Either drop the config, or ship the contrib by layering a module that enables it
       (`contribs.<name>.enable = lib.mkForce true`) onto the same eval — the shape
-      `contrib/default.nix`'s `withModules` and the sandbox checks already use.
+      `contrib/default.nix`'s `withModules` and the workspace checks already use.
     '';
+
+  # Prints renamed-option warnings (mkRenamedOptionModule) from the same leaf.
+  showWarnings = v: lib.foldr (w: lib.warn w) v config.warnings;
 
   # Guard for the removed `agentSandbox.*` root, forced from the namespace name
   # every render produces (a `throw`, since kubenix has no `assertions` option).
@@ -99,59 +115,59 @@ let
 
       It is a prefix swap and nothing else moved — `agentSandbox.broker.enable`
       is `scooter.broker.enable`, `agentSandbox.sandboxPod.extraEnv` is
-      `scooter.sandboxPod.extraEnv`. The old name read as if the platform were a
-      property of the agent's sandbox, when `sandboxPod` is one child among the
-      services.
+      `scooter.workspace.pod.extraEnv`. The old name read as if the platform were a
+      property of the agent's workspace, when the workspace pod is one child among
+      the services.
     '';
-  # Sandbox SYS_ADMIN must be user-namespaced unless explicitly waived.
+  # Workspace SYS_ADMIN must be user-namespaced unless explicitly waived.
   sandboxConfinement = v:
-    if !cfg.sandboxUserNamespace && !cfg.allowUnconfinedSandbox then throw ''
-      scooter.sandboxUserNamespace is off, so every sandbox pod would hold CAP_SYS_ADMIN
+    if !cfg.workspace.userNamespace && !cfg.workspace.allowUnconfined then throw ''
+      scooter.workspace.userNamespace is off, so every workspace pod would hold CAP_SYS_ADMIN
       in the HOST user namespace: effectively root on the node.
 
       Turn it back on (Kubernetes >= 1.33, a user-namespace-capable runtime, and
-      scooter.sandboxRuntimeClass, e.g. "crun"). On a single-user machine that cannot,
-      set scooter.allowUnconfinedSandbox = true to accept the risk.
+      scooter.workspace.runtimeClass, e.g. "crun"). On a single-user machine that cannot,
+      set scooter.workspace.allowUnconfined = true to accept the risk.
     ''
-    else if cfg.sandboxUserNamespace && cfg.sandboxRuntimeClass == null then throw ''
-      scooter.sandboxUserNamespace needs scooter.sandboxRuntimeClass: under plain runc a
-      user-namespaced sandbox's systemd gets no writable cgroup and never boots.
+    else if cfg.workspace.userNamespace && cfg.workspace.runtimeClass == null then throw ''
+      scooter.workspace.userNamespace needs scooter.workspace.runtimeClass: under plain runc a
+      user-namespaced workspace's systemd gets no writable cgroup and never boots.
 
       Set it to a cgroup-delegating runtime on the cluster (e.g. "crun"; see
       `kubectl get runtimeclass`). On a single-user machine without one, set
-      scooter.sandboxUserNamespace = false and scooter.allowUnconfinedSandbox = true.
+      scooter.workspace.userNamespace = false and scooter.workspace.allowUnconfined = true.
     ''
     else v;
   # The ingress targets the UI when it is deployed (it proxies the API on the same
   # origin), else the agent-host directly.
   ingressBackend = if cfg.ui.enable then "ui" else "agent-host";
 
-  # A sandbox holding this audience could pass as agent-host's caller.
+  # A workspace holding this audience could pass as agent-host's caller.
   callerTokenAudience =
     if builtins.elem "scooter-agent-host-caller" cfg.deployTools.tokenAudiences then
-      throw "scooter.deployTools.tokenAudiences must not contain scooter-agent-host-caller: every sandbox would get a token for agent-host's caller check."
+      throw "scooter.deployTools.tokenAudiences must not contain scooter-agent-host-caller: every workspace would get a token for agent-host's caller check."
     else "scooter-agent-host-caller";
 
   # The /agui request body limit scooter.uploads implies ("144m" for the defaults).
   uploadMaxBody = import ./upload-max-body.nix { inherit (cfg.uploads) maxFileBytes maxFilesPerMessage; };
 
-  # The enabled contribs' sandbox-pod parts as a manifest overlay spliced into the
+  # The enabled contribs' workspace-pod parts as a manifest overlay spliced into the
   # Sandbox CR the agent-host creates; empty when nothing contributes.
   contribPodOverlay = lib.optionalAttrs
-    (cfg.sandboxPod.extraEnv != [ ] || cfg.sandboxPod.extraVolumes != [ ] || cfg.sandboxPod.extraVolumeMounts != [ ])
+    (cfg.workspace.pod.extraEnv != [ ] || cfg.workspace.pod.extraVolumes != [ ] || cfg.workspace.pod.extraVolumeMounts != [ ])
     {
       spec.podTemplate.spec = {
         # `sandbox` is the container the overlay's strategic merge keys on.
         containers = [{
           name = "sandbox";
-          env = cfg.sandboxPod.extraEnv;
-          volumeMounts = cfg.sandboxPod.extraVolumeMounts;
+          env = cfg.workspace.pod.extraEnv;
+          volumeMounts = cfg.workspace.pod.extraVolumeMounts;
         }];
-        volumes = cfg.sandboxPod.extraVolumes;
+        volumes = cfg.workspace.pod.extraVolumes;
       };
     };
   # One ConfigMap carries both halves, so it renders when either is non-empty.
-  overlayCmNeeded = cfg.deployTools.sandboxManifestOverlay != { } || contribPodOverlay != { };
+  overlayCmNeeded = cfg.deployTools.workspaceManifestOverlay != { } || contribPodOverlay != { };
 
   # --- Model catalog: fold availableModels (provider -> model id -> opts) into the list
   # the agent-host reads as AGENT_MODELS_JSON, where a model offered by two providers is
@@ -221,6 +237,36 @@ let
   uiDefaultTheme = let id = cfg.ui.defaultTheme; in
     if builtins.elem id uiBuiltinThemes || cfg.ui.themes ? ${id} then id
     else throw "scooter.ui.defaultTheme is \"${id}\", which is neither a built-in (${lib.concatStringsSep ", " uiBuiltinThemes}) nor a key of scooter.ui.themes (${lib.concatStringsSep ", " (lib.attrNames cfg.ui.themes)}).";
+
+  # scooter.agent.acpAgents as ACP_AGENTS_JSON, Secret files under acpSecretDir.
+  acpSecretDir = name: "/var/run/secrets/acp-agents/${name}";
+  acpFileKey = role: rel: "${role}-${lib.replaceStrings [ "/" ] [ "__" ] rel}";
+  acpFileJson = name: role: rel: f:
+    if (f.text == null) == (f.secret == null) then
+      throw "scooter.agent.acpAgents.${name}.home.${role}.\"${rel}\" must set exactly one of `text` and `secret`."
+    else if f.text != null then { content = f.text; }
+    else { path = "${acpSecretDir name}/${acpFileKey role rel}"; };
+  acpAgentJson = name: a: {
+    inherit (a) command args env;
+    modelTag = name;
+  } // lib.optionalAttrs (a.home != null) {
+    home = {
+      inherit (a.home) env userFiles;
+      files = lib.mapAttrs (acpFileJson name "files") a.home.files;
+      sharedFiles = lib.mapAttrs (acpFileJson name "sharedFiles") a.home.sharedFiles;
+    } // lib.filterAttrs (_: v: v != null) { inherit (a.home) entryDelimiter promptFile skillsDir; };
+  } // lib.optionalAttrs (a.preflight != null) { preflight = { inherit (a.preflight) command args; }; };
+  acpAgentsJson = builtins.toJSON (lib.mapAttrs (name: a:
+    lib.warnIf (!(cfg.agent.availableModels ? ${name}))
+      "scooter.agent.acpAgents.${name} has no models under scooter.agent.availableModels.${name}, so no conversation can run on it."
+      (acpAgentJson name a)) cfg.agent.acpAgents);
+  # One projected volume per agent for its Secret files.
+  acpSecretSources = name: a:
+    lib.optionals (a.home != null) (lib.concatLists (lib.mapAttrsToList (role: files:
+      lib.mapAttrsToList (rel: f: { secret = { name = f.secret.secret; items = [{ inherit (f.secret) key; path = acpFileKey role rel; }]; }; })
+        (lib.filterAttrs (_: f: f.secret != null) files))
+      { inherit (a.home) files sharedFiles; }));
+  acpSecretVolumes = lib.filterAttrs (_: s: s != [ ]) (lib.mapAttrs acpSecretSources cfg.agent.acpAgents);
 
   # agent.env is set on the agent-host and, with agent.envPassthrough, forwarded to goose;
   # a name the platform already sets would be silently shadowed by k8s, so it throws.
@@ -346,13 +392,13 @@ let
     (lib.filterAttrs (_: c: c.enable && c.services.broker.enable
       && c.services.broker.notifyAwaitingInput) config.contribs);
   # Skill DIRECTORIES ship SKILL.md to the agent as `<name>.md`, with a note naming
-  # the sandbox copy (modules/skills/sandbox.nix) after the frontmatter,
+  # the workspace copy (modules/skills/workspace.nix) after the frontmatter,
   # since a skill resolves its scripts/ against "the directory it was loaded from"
   # and the agent-host's copy is not the one the agent's shell can run.
   withSandboxNote = name: text:
     let
       lines = lib.splitString "\n" text;
-      note = "> In Scooter this skill's directory is `/etc/scooter/skills/${name}`, in your sandbox. "
+      note = "> In Scooter this skill's directory is `/etc/scooter/skills/${name}`, in your workspace. "
         + "Resolve its `scripts/` and `reference/` paths against that directory and run them with your shell.";
       # The index of the frontmatter's closing `---`, or null when there is none.
       close = if lines != [ ] && lib.head lines == "---"
@@ -393,12 +439,19 @@ in
   # ./testing.nix is absent on purpose (test-only overrides are opted into by a test
   # manifest), and the contribs arrive via `contribModules`, each declaring its own
   # `contribs.<name>` options and manifests with contrib/spec.nix as their schema.
-  imports = [ kubenix.modules.k8s ./images.nix ./availability.nix ./scooter-packages.nix ./db-spec.nix ./postgres.nix ./db-migrate.nix ./schema-gate.nix ./contrib-db.nix ./contrib-env.nix ./contrib-tokenproxy.nix ./contrib-permissions.nix ./contrib-approvals.nix ./roles.nix ./broker.nix ./sandbox-pod.nix ./sandbox-volumes.nix ./webhooks.nix ./byoc.nix ./scheduler.nix ./conversation-controller.nix ./warm-store-controller.nix ./network-policy.nix ./legacy-state-migration.nix ./event-backfill.nix ./skills ]
+  imports = [ kubenix.modules.k8s ./images.nix ./availability.nix ./scooter-packages.nix ./db-spec.nix ./postgres.nix ./db-migrate.nix ./schema-gate.nix ./contrib-db.nix ./contrib-env.nix ./contrib-tokenproxy.nix ./contrib-permissions.nix ./contrib-approvals.nix ./roles.nix ./broker.nix ./workspace-pod.nix ./workspace-volumes.nix ./workspace-renames.nix ./webhooks.nix ./byoc.nix ./scheduler.nix ./conversation-controller.nix ./warm-store-controller.nix ./network-policy.nix ./legacy-state-migration.nix ./event-backfill.nix ./skills ]
     ++ contribModules;
 
   # Declared only so a definition on the old root reaches `legacyRoot`'s message; no
   # `default`, because a default is injected as a definition and would make
   # `isDefined` true for every render.
+  # Collects mkRenamedOptionModule deprecations; `showWarnings` prints them.
+  options.warnings = lib.mkOption {
+    type = lib.types.listOf lib.types.str;
+    default = [ ];
+    internal = true;
+  };
+
   options.agentSandbox = lib.mkOption {
     type = lib.types.raw;
     internal = true;
@@ -409,8 +462,8 @@ in
   options.scooter = with lib; {
     namespace = mkOption {
       type = types.str;
-      default = "agent-sandbox";
-      description = "Namespace for the platform + sandboxes.";
+      default = "scooter";
+      description = "Namespace for the platform + workspaces.";
     };
 
     convTokenSecret = mkOption {
@@ -430,7 +483,7 @@ in
         secretKeyRef with no `optional`, so a missing Secret fails container creation and
         the pod never starts. The alternative — treating an absent key as "no
         authentication" — is a configuration where any in-cluster caller can name any
-        conversation and reach its sandbox exec, and whose only symptom is that
+        conversation and reach its workspace exec, and whose only symptom is that
         everything works. A pod that refuses to start is the better failure. Why: #700.
       '';
     };
@@ -525,7 +578,7 @@ in
       example = "123456789012.dkr.ecr.us-east-1.amazonaws.com/myorg/";
       description = ''
         Registry/repository prefix prepended to the default image names
-        (agent-host, agent-broker, agent-webhooks, agent-sandbox-os). Defaults to
+        (agent-host, agent-broker, agent-webhooks, agent-workspace-os). Defaults to
         the published ghcr images (the publish-images workflow pushes them there).
         Set to "" for bare local names (`agent-host:latest`) when images are
         side-loaded (kind/k3s e2e), or to an ECR/registry prefix (WITH trailing
@@ -549,59 +602,59 @@ in
       defaultText = literalExpression "config.scooter.images.agent-host.ref.fullUrl";
       description = "OCI ref of the agent-host image.";
     };
-    sandboxImage = mkOption {
+    workspace.image = mkOption {
       type = types.str;
-      default = cfg.images.agent-sandbox-os.ref.fullUrl;
-      defaultText = literalExpression "config.scooter.images.agent-sandbox-os.ref.fullUrl";
-      description = "OCI ref of the generic Nix sandbox image.";
+      default = cfg.images.agent-workspace-os.ref.fullUrl;
+      defaultText = literalExpression "config.scooter.images.agent-workspace-os.ref.fullUrl";
+      description = "OCI ref of the generic Nix workspace image.";
     };
-    sandboxRuntimeClass = mkOption {
+    workspace.runtimeClass = mkOption {
       type = types.nullOr types.str;
       default = null;
       example = "crun";
       description = ''
-        RuntimeClass for the per-conversation sandbox pod (the systemd-PID-1 image).
-        A cgroup-delegating runtime (e.g. crun) gives the sandbox's systemd a writable
-        cgroup subtree in its OWN private cgroup namespace, so the sandbox runs
-        NON-privileged. Required by `sandboxUserNamespace`, so evaluation fails when it
-        is null unless `allowUnconfinedSandbox` is set; an unconfined sandbox under the
+        RuntimeClass for the per-conversation workspace pod (the systemd-PID-1 image).
+        A cgroup-delegating runtime (e.g. crun) gives the workspace's systemd a writable
+        cgroup subtree in its OWN private cgroup namespace, so the workspace runs
+        NON-privileged. Required by `workspace.userNamespace`, so evaluation fails when it
+        is null unless `workspace.allowUnconfined` is set; an unconfined workspace under the
         cluster default runtime is privileged-equivalent, forces the HOST cgroup
-        namespace and lets a booting sandbox churn the host /kubepods.slice tree (node
+        namespace and lets a booting workspace churn the host /kubepods.slice tree (node
         instability; on a workstation node, a host-session logout). Set to a runtime
         present on the cluster (`kubectl get runtimeclass`).
       '';
     };
-    sandboxUserNamespace = mkOption {
+    workspace.userNamespace = mkOption {
       type = types.bool;
       default = true;
       description = ''
-        Run each sandbox pod, and the warm-store seed Job, in its own Kubernetes user
+        Run each workspace pod, and the warm-store seed Job, in its own Kubernetes user
         namespace (`hostUsers: false`) with an unmasked /proc (`procMount: Unmasked`).
-        The sandbox's root and its CAP_SYS_ADMIN then map to an unprivileged host uid,
+        The workspace's root and its CAP_SYS_ADMIN then map to an unprivileged host uid,
         so systemd in the pod cannot act on the host, and the image turns on Nix's
         build sandbox (see `devEnvNix.autoBuildSandbox`). Needs Kubernetes >= 1.33,
         a runtime with user-namespace support (containerd >= 2.0 or CRI-O, with
         runc >= 1.2 or crun >= 1.9), and volumes on a filesystem that supports
         idmapped mounts (ext4, xfs, btrfs, tmpfs, overlayfs). It also needs
-        `sandboxRuntimeClass`, since plain runc gives a user-namespaced systemd no
+        `workspace.runtimeClass`, since plain runc gives a user-namespaced systemd no
         writable cgroup; evaluation fails without one. The agent-host refuses to start
-        on a cluster older than 1.33. Turning this off needs `allowUnconfinedSandbox`.
+        on a cluster older than 1.33. Turning this off needs `workspace.allowUnconfined`.
       '';
     };
-    allowUnconfinedSandbox = mkOption {
+    workspace.allowUnconfined = mkOption {
       type = types.bool;
       default = false;
       description = ''
-        DANGEROUS. Allow sandbox pods without a user namespace
-        (`sandboxUserNamespace = false`). The sandbox's systemd needs CAP_SYS_ADMIN,
+        DANGEROUS. Allow workspace pods without a user namespace
+        (`workspace.userNamespace = false`). The workspace's systemd needs CAP_SYS_ADMIN,
         which then applies to the HOST user namespace: any code in any conversation
         effectively has root on the node. Evaluation and agent-host startup both
-        fail on an unconfined sandbox unless this is set. Only for a single-user
+        fail on an unconfined workspace unless this is set. Only for a single-user
         machine whose cluster cannot run user namespaces, such as k3d on a Docker
         that itself runs in a user namespace.
       '';
     };
-    sandboxGpuResource = mkOption {
+    workspace.gpuResource = mkOption {
       type = types.str;
       default = "nvidia.com/gpu";
       example = "nvidia.com/gpu-all";
@@ -611,26 +664,34 @@ in
         generic-cdi-plugin on NixOS) advertise other names such as `nvidia.com/gpu-all`.
       '';
     };
-    sandboxSizes = mkOption {
+    workspace.sizes = mkOption {
       type = types.attrsOf (types.submodule {
         options = {
-          cpu = mkOption { type = types.str; description = "CPU limit, and the request too unless `cpuRequest` is set, e.g. \"2\" or \"500m\"."; };
-          cpuRequest = mkOption {
-            type = types.nullOr types.str;
-            default = null;
-            example = "500m";
-            description = ''
-              CPU request below `cpu`, so the sandbox reserves this much on its node
-              but can burst up to `cpu` when the node has spare cycles. Setting it
-              makes the pod Burstable instead of Guaranteed. null = the same as `cpu`.
-            '';
+          cpu = mkOption { type = types.str; description = "CPU limit, and the request unless `requests.cpu` is set, e.g. \"2\" or \"500m\"."; };
+          memory = mkOption { type = types.str; description = "Memory limit, and the request unless `requests.memory` is set, e.g. \"4Gi\" or \"512Mi\"."; };
+          requests = {
+            cpu = mkOption {
+              type = types.nullOr types.str;
+              default = null;
+              example = "500m";
+              description = "CPU request at or below `cpu`; null = the same as `cpu`.";
+            };
+            memory = mkOption {
+              type = types.nullOr types.str;
+              default = null;
+              example = "2Gi";
+              description = ''
+                Memory request at or below `memory`; null = the same as `memory`. A node
+                short on memory evicts or OOM-kills pods using more than they requested,
+                so lowering this risks the workspace more than lowering `requests.cpu`.
+              '';
+            };
           };
-          memory = mkOption { type = types.str; description = "Memory quantity (requests == limits, since memory can't be reclaimed without an OOM kill), e.g. \"4Gi\" or \"512Mi\"."; };
           gpu = mkOption {
             type = types.nullOr types.ints.unsigned;
             default = null;
             # k8s requires gpu request == limit, so one count renders on both sides.
-            description = "Whole GPUs (requested as `sandboxGpuResource`) for this preset; null = none.";
+            description = "Whole GPUs (requested as `workspace.gpuResource`) for this preset; null = none.";
           };
           hint = mkOption {
             type = types.str;
@@ -638,7 +699,7 @@ in
             example = "Parallel builds, large test runs.";
             description = ''
               Deployment guidance for when to pick this size, shown to the AGENT by
-              show_sandbox_resources and to the USER under the Sandbox tab's size
+              show_workspace_resources and to the USER under the Sandbox tab's size
               picker (not inside the option labels — an <option> can't wrap, so a
               hint there truncates the cpu/memory numbers). Mirrors
               agent.availableModels.<id>.hint — both pick by workload rather than
@@ -649,8 +710,8 @@ in
             type = types.bool;
             default = false;
             description = ''
-              Mark this preset as the size a new sandbox comes up with. EXACTLY ONE
-              preset must set it (see scooter.defaultSandboxSizeName), so the
+              Mark this preset as the size a new workspace comes up with. EXACTLY ONE
+              preset must set it (see scooter.workspace.defaultSizeName), so the
               default lives beside the numbers it selects rather than in a separate
               option naming a key that has to be kept in sync.
             '';
@@ -671,18 +732,19 @@ in
         xlarge = { cpu = "8"; memory = "32Gi"; };
         gpu-small = { cpu = "4"; memory = "16Gi"; gpu = 1; };
         # Reserves one core, bursts to eight.
-        burst = { cpu = "8"; cpuRequest = "1"; memory = "16Gi"; };
+        burst = { cpu = "8"; memory = "16Gi"; requests.cpu = "1"; };
       };
       description = ''
-        Named sandbox size presets — a map of preset-name → {cpu, memory}. By
+        Named workspace size presets — a map of preset-name → {cpu, memory}. By
         default each preset sets BOTH requests and limits to the same value
-        (Guaranteed QoS), so a sandbox at that size is hard-capped and cannot burst
+        (Guaranteed QoS), so a workspace at that size is hard-capped and cannot burst
         into its neighbours' resources. The agent can request a preset by name (via
-        set_sandbox_resources), and the UI shows a dropdown.
+        set_workspace_resources), and the UI shows a dropdown.
 
-        To overcommit CPU, give a preset a `cpuRequest` below its `cpu`: an idle
-        sandbox then reserves only the request, and a busy one bursts up to `cpu`
-        when the node has room. Memory always renders requests == limits.
+        To overcommit, give a preset `requests.cpu` (or `requests.memory`) below its
+        limit: an idle workspace then reserves only the request on its node, and a
+        busy one bursts up to the limit when the node has room (Burstable QoS). A GPU
+        always renders requests == limits, as k8s requires.
 
         The built-in table ships only `tiny` and `medium`, because every preset is a
         promise that the cluster can schedule that shape — which the platform can't
@@ -691,52 +753,52 @@ in
         fuller menu). NOTE that with the built-in table there is no size ABOVE the
         default, so a deployment whose agents do heavy builds should add one.
 
-        Exactly one preset sets `default = true` — the size a new sandbox comes up
+        Exactly one preset sets `default = true` — the size a new workspace comes up
         with. Set the map to { } to offer no presets at all (the UI then hides the
         picker and the platform default applies).
       '';
     };
-    defaultSandboxSizeName = mkOption {
+    workspace.defaultSizeName = mkOption {
       type = types.nullOr types.str;
       internal = true;
       readOnly = true;
       # Derived from the preset marked `default`, so no second option can drift from the map.
       default =
         let
-          flagged = lib.attrNames (lib.filterAttrs (_: p: p.default) cfg.sandboxSizes);
-          names = lib.concatStringsSep ", " (lib.attrNames cfg.sandboxSizes);
+          flagged = lib.attrNames (lib.filterAttrs (_: p: p.default) cfg.workspace.sizes);
+          names = lib.concatStringsSep ", " (lib.attrNames cfg.workspace.sizes);
         in
         # A `throw` rather than an assertion, because kubenix's module system has no
         # `assertions` option.
-        if cfg.sandboxSizes == { } then null
+        if cfg.workspace.sizes == { } then null
         else if lib.length flagged == 1 then lib.head flagged
         else if flagged == [ ] then
           throw ''
-            No preset in scooter.sandboxSizes sets `default = true`, so a new
-            sandbox has no size to come up with. Mark exactly one (have: ${names}).
+            No preset in scooter.workspace.sizes sets `default = true`, so a new
+            workspace has no size to come up with. Mark exactly one (have: ${names}).
           ''
         else
           throw ''
-            ${toString (lib.length flagged)} presets in scooter.sandboxSizes set
+            ${toString (lib.length flagged)} presets in scooter.workspace.sizes set
             `default = true` (${lib.concatStringsSep ", " flagged}); exactly one may.
           '';
       description = ''
-        The preset marked `default = true`, resolved from sandboxSizes; null when a
-        deployment offers no presets. Read by the agent-host (SANDBOX_DEFAULT_SIZE_NAME + SANDBOX_RESOURCES)
+        The preset marked `default = true`, resolved from workspace.sizes; null when a
+        deployment offers no presets. Read by the agent-host (WORKSPACE_DEFAULT_SIZE_NAME + WORKSPACE_RESOURCES)
         and by conversation.nix. Not settable —
         declare the default on the preset.
       '';
     };
-    defaultSandboxPresetResources = mkOption {
+    workspace.defaultPresetResources = mkOption {
       type = types.nullOr (types.attrsOf (types.attrsOf types.str));
       internal = true;
       readOnly = true;
       default =
-        if cfg.defaultSandboxSizeName == null then null
-        else presetResources cfg.defaultSandboxSizeName cfg.sandboxSizes.${cfg.defaultSandboxSizeName};
+        if cfg.workspace.defaultSizeName == null then null
+        else presetResources cfg.workspace.defaultSizeName cfg.workspace.sizes.${cfg.workspace.defaultSizeName};
       description = ''
         The default preset as a k8s resources block, read by the agent-host
-        (SANDBOX_RESOURCES) and conversation.nix so both render it the same way.
+        (WORKSPACE_RESOURCES) and conversation.nix so both render it the same way.
       '';
     };
     # Generic deployment-parameterized tool injection: a deployment fills these with
@@ -745,7 +807,7 @@ in
       scooterConfigMap = mkOption {
         type = types.nullOr types.str;
         default = null;
-        description = "A deployment's .scooter ConfigMap to mount at /etc/agent-sandbox/scooter.";
+        description = "A deployment's .scooter ConfigMap to mount at /etc/scooter/deployment.";
       };
       tokenAudiences = mkOption {
         type = types.listOf types.str;
@@ -761,7 +823,7 @@ in
           NIX_CONFIG = "extra-substituters = http://cache/itops\nflake-registry = /etc/nix/registry.json";
         };
         description = ''
-          Extra env vars a deployment's tools need, set on each sandbox. Values may
+          Extra env vars a deployment's tools need, set on each workspace. Values may
           contain newlines, `;`, and `=` — they're carried to the pod as JSON
           (SCOOTER_ENV), so a multi-line NIX_CONFIG survives intact.
         '';
@@ -777,8 +839,8 @@ in
           "registry.json" = ''{"flakes":[],"version":2}'';
         };
         description = ''
-          Config FILES to mount into every sandbox, as a flat directory at
-          `/etc/agent-sandbox/config/`. Keys are plain filenames (no slashes),
+          Config FILES to mount into every workspace, as a flat directory at
+          `/etc/scooter/config/`. Keys are plain filenames (no slashes),
           values are file contents; files sit side-by-side so one can reference
           another by relative name (e.g. `import ./module.nix`).
 
@@ -789,7 +851,7 @@ in
           read-only.
         '';
       };
-      sandboxManifestOverlay = mkOption {
+      workspaceManifestOverlay = mkOption {
         type = types.attrsOf types.anything;
         default = { };
         example = {
@@ -809,7 +871,7 @@ in
           Scooter's code. Rendered to the ConfigMap `sandbox-manifest-overlay` (one key
           `overlay.yaml`) and read by the agent-host at conversation-create time.
 
-          Merge semantics (see services/agent-host/src/session/sandboxOverlay.ts): dicts merge
+          Merge semantics (see services/agent-host/src/session/workspaceOverlay.ts): dicts merge
           deep; scalars replace; LISTS strategic-merge by `name` (an env/volume/mount
           with a matching `name` is patched, others appended) — so you patch one
           container's env by restating just `{ name = "sandbox"; env = [ … ]; }`.
@@ -820,19 +882,19 @@ in
           a conversation from its identity, auth, or storage.
 
           GIT_AUTHOR_* / GIT_COMMITTER_* in a container's env are rejected: they
-          would override the commit identity the sandbox reads from the broker.
+          would override the commit identity the workspace reads from the broker.
         '';
         apply = overlay:
           let containers = overlay.spec.podTemplate.spec.containers or [ ];
           in builtins.deepSeq
-            (map (c: gitIdentityGuard "scooter.deployTools.sandboxManifestOverlay" (c.env or [ ])) containers)
+            (map (c: gitIdentityGuard "scooter.deployTools.workspaceManifestOverlay" (c.env or [ ])) containers)
             overlay;
       };
     };
     uiImage = mkOption {
       type = types.str;
-      default = cfg.images.agent-sandbox-ui.ref.fullUrl;
-      defaultText = literalExpression "config.scooter.images.agent-sandbox-ui.ref.fullUrl";
+      default = cfg.images.agent-ui.ref.fullUrl;
+      defaultText = literalExpression "config.scooter.images.agent-ui.ref.fullUrl";
       description = "OCI ref of the UI image (nginx + static build + API proxy).";
     };
     ui.enable = mkOption {
@@ -906,15 +968,15 @@ in
       '';
     };
     # Internal: set by modules/testing.nix, never by a deploy config.
-    sandboxResources = mkOption {
+    workspace.resources = mkOption {
       type = types.nullOr types.attrs;
       default = null;
       description = ''
-        Resource requests/limits for each conversation's sandbox pod, as
+        Resource requests/limits for each conversation's workspace pod, as
         {requests = {cpu, memory}; limits = {cpu, memory};}. null = the agent-host
-        default (Guaranteed QoS, 2 cpu / 4Gi — reserves the full amount per sandbox).
+        default (Guaranteed QoS, 2 cpu / 4Gi — reserves the full amount per workspace).
         Set smaller values on constrained clusters (CI runners) where reserving
-        2 whole CPUs per sandbox makes a second concurrent sandbox unschedulable.
+        2 whole CPUs per workspace makes a second concurrent workspace unschedulable.
       '';
     };
 
@@ -952,7 +1014,7 @@ in
           }
         '';
         description = ''
-          Conversation hooks, keyed by id: bash scripts run in each conversation's sandbox
+          Conversation hooks, keyed by id: bash scripts run in each conversation's workspace
           at fixed points in a turn, speaking Claude Code's hook protocol. A contrib adds its
           own under `contribs.<name>.agent.hooks` (ids `<name>.<id>`).
         '';
@@ -965,7 +1027,7 @@ in
           { team-skills.command = "cat /etc/team-skills.json"; }
         '';
         description = ''
-          Skill providers, keyed by id: bash scripts run in each conversation's sandbox
+          Skill providers, keyed by id: bash scripts run in each conversation's workspace
           before every agent run, each printing skills to offer next to the deployment's
           and the user's own. A contrib adds its own under
           `contribs.<name>.agent.skillProviders` (ids `<name>.<id>`).
@@ -1133,6 +1195,119 @@ in
           Create the Secret out-of-band; it is referenced without `optional`, so a
           missing Secret or key fails container creation instead of starting the
           agent without its credential.
+        '';
+      };
+
+      acpAgents = mkOption {
+        type = types.attrsOf (types.submodule {
+          options = {
+            command = mkOption {
+              type = types.str;
+              example = "hermes";
+              description = "The agent's binary, on the agent-host image's PATH (see `scooter.images.agent-host.extraPackages`).";
+            };
+            args = mkOption {
+              type = types.listOf types.str;
+              default = [ ];
+              example = [ "acp" ];
+              description = "Arguments that start its ACP server on stdio.";
+            };
+            env = mkOption {
+              type = types.attrsOf types.str;
+              default = { };
+              description = "Extra environment for the agent process only.";
+            };
+            home = mkOption {
+              default = null;
+              description = ''
+                The agent's state directory, made fresh for each conversation under agent-host's
+                scratch space. null runs the agent without one.
+              '';
+              type = types.nullOr (types.submodule {
+                options = let
+                  fileType = types.submodule {
+                    options = {
+                      text = mkOption { type = types.nullOr types.str; default = null; description = "The file's content."; };
+                      secret = mkOption {
+                        type = types.nullOr (types.submodule {
+                          options = {
+                            secret = mkOption { type = types.str; description = "Name of the Secret, in the platform namespace."; };
+                            key = mkOption { type = types.str; description = "The key holding the file."; };
+                          };
+                        });
+                        default = null;
+                        description = "A Secret key whose value is the file, for credentials.";
+                      };
+                    };
+                  };
+                in {
+                  env = mkOption {
+                    type = types.str;
+                    example = "HERMES_HOME";
+                    description = "The variable pointing the agent at its home.";
+                  };
+                  files = mkOption {
+                    type = types.attrsOf fileType;
+                    default = { };
+                    description = "Files written into the home before each start, by home-relative path. Each sets exactly one of `text` and `secret`.";
+                  };
+                  sharedFiles = mkOption {
+                    type = types.attrsOf fileType;
+                    default = { };
+                    description = ''
+                      Overrides of `files` for conversations that are not the owner's private ones
+                      (shared and Slack conversations), e.g. a config with the agent's memory tool off.
+                    '';
+                  };
+                  userFiles = mkOption {
+                    type = types.listOf types.str;
+                    default = [ ];
+                    example = [ "memories/MEMORY.md" ];
+                    description = ''
+                      Home-relative files kept per conversation owner in the database: loaded before
+                      the agent starts and saved after each turn of the owner's private conversations.
+                    '';
+                  };
+                  entryDelimiter = mkOption {
+                    type = types.nullOr types.str;
+                    default = null;
+                    description = "Separates a user file's entries, so two conversations' edits merge instead of the later one winning.";
+                  };
+                  promptFile = mkOption {
+                    type = types.nullOr types.str;
+                    default = null;
+                    description = "Home-relative file Scooter's system prompt is written to (the agent's identity file).";
+                  };
+                  skillsDir = mkOption {
+                    type = types.nullOr types.str;
+                    default = null;
+                    description = "Home-relative directory the conversation's skills are written into as `<name>/SKILL.md`.";
+                  };
+                };
+              });
+            };
+            preflight = mkOption {
+              default = null;
+              description = ''
+                A check run with the agent's environment before each start; a non-zero exit refuses
+                the session. Use it to prove the agent's own shell and file tools are off.
+              '';
+              type = types.nullOr (types.submodule {
+                options = {
+                  command = mkOption { type = types.str; description = "The check's binary."; };
+                  args = mkOption { type = types.listOf types.str; default = [ ]; description = "Its arguments."; };
+                };
+              });
+            };
+          };
+        });
+        default = { };
+        description = ''
+          Extra ACP agents, keyed by name: any CLI that serves ACP on stdio, run in agent-host next
+          to the default agent. A conversation runs on one when its model (picked, or the catalog
+          default) is listed under `availableModels.<name>`, so making such a model the default
+          makes the agent the deployment's default. The agent's own shell, file and code tools
+          would run in agent-host, so they must be off: it gets the workspace's tools over MCP.
         '';
       };
       command = mkOption {
@@ -1305,20 +1480,20 @@ in
       default = 30 * 60 * 1000;
       description = ''
         Idle window before the agent-host auto-suspends a conversation (drops
-        the sandbox pod, keeps the PVCs). The agent-host owns the activity
+        the workspace pod, keeps the PVCs). The agent-host owns the activity
         signal, so it self-manages lifecycle; activity metadata is still
         exposed via the management API for an external controller. 0 disables.
       '';
     };
 
-    sandboxUpdatePolicy = mkOption {
+    workspace.updatePolicy = mkOption {
       type = types.enum [ "deferred" "immediate" ];
       default = "deferred";
       description = ''
-        When a running sandbox adopts a changed pod template (a new sandbox
+        When a running workspace adopts a changed pod template (a new workspace
         image, env or platform fields). "deferred" updates the Sandbox but
         keeps the running pod until it next stops: idle suspend,
-        restart_sandbox, the UI's Restart button or pod loss. The UI shows
+        restart_workspace, the UI's Restart button or pod loss. The UI shows
         "Update available" meanwhile. "immediate" replaces the pod on the
         conversation's next resume, ending its running processes.
       '';
@@ -1415,7 +1590,7 @@ in
         description = ''
           Name prefixes of the ingress's session cookies (oauth2-proxy's
           `cookie_name`, the ALB's auth cookie). The web-service proxy strips them
-          from requests forwarded into a sandbox, and from `Set-Cookie` on the
+          from requests forwarded into a workspace, and from `Set-Cookie` on the
           responses coming out of one: a pod that receives the user's session
           cookie can replay it as that user. Set this to your ingress's cookie name
           if you changed it.
@@ -1424,7 +1599,7 @@ in
       sessionCheckUrl = mkOption {
         type = types.nullOr types.str;
         default = null;
-        example = "http://oauth2-proxy.agent-sandbox.svc.cluster.local/oauth2/auth";
+        example = "http://oauth2-proxy.scooter.svc.cluster.local/oauth2/auth";
         description = ''
           header mode: the auth proxy's forwardAuth endpoint (oauth2-proxy's
           `/oauth2/auth`, which Authelia and Pomerium also provide). The router
@@ -1436,17 +1611,17 @@ in
       };
       callerAuth = mkOption {
         type = types.enum [ "off" "log" "enforce" ];
-        default = "log";
+        default = "enforce";
         description = ''
           How agent-host checks that a request came from the conversation router or
           conversation-controller, which present a projected ServiceAccount token
           (audience `scooter-agent-host-caller`), before it trusts the request's
           identity headers. Without it, anything that reaches an agent-host pod past
-          the NetworkPolicy can claim to be any user. `log` counts unauthenticated
-          requests in `scooter_agent_host_caller_auth_total` and warns, but serves
-          them. `enforce` refuses them with 401 (503 while TokenReview is down for a
-          token it has not seen). Roll out `log` first, so the router and controller
-          send tokens before agent-host requires them. Callers admitted through
+          the NetworkPolicy can claim to be any user. `enforce` refuses
+          unauthenticated requests with 401 (503 while TokenReview is down for a
+          token it has not seen). `log` counts them in
+          `scooter_agent_host_caller_auth_total` and warns, but serves them; use it
+          to find a caller that sends no token before enforcing. Callers admitted through
           `networkPolicy.agentHostExtraIngress` must be in `callerServiceAccounts`.
         '';
       };
@@ -1469,20 +1644,20 @@ in
           stops treating a caller with no identity as the single user, so it cannot
           change another user's conversation. Requires
           `sessionCheckUrl` in header mode, or `albRegion` in alb-oidc mode; the
-          render fails without one. In alb-oidc mode, set `sandboxSessionCheckUrl`
-          too when sandbox hosts sit behind an auth proxy rather than the ALB.
+          render fails without one. In alb-oidc mode, set `workspaceSessionCheckUrl`
+          too when workspace hosts sit behind an auth proxy rather than the ALB.
           Setting it to `false` trusts the identity header as sent, so any client
           that reaches the router can claim to be any user; the router then only
           logs what it would refuse ("auth would reject", "auth identity mismatch").
         '';
       };
-      sandboxSessionCheckUrl = mkOption {
+      workspaceSessionCheckUrl = mkOption {
         type = types.nullOr types.str;
         default = null;
         description = ''
-          As `sessionCheckUrl`, for requests to `ingress.sandboxDomain` hosts;
+          As `sessionCheckUrl`, for requests to `ingress.workspaceDomain` hosts;
           defaults to `sessionCheckUrl` in header mode. It applies in alb-oidc mode
-          too, for sandbox hosts behind an auth proxy rather than the ALB: the
+          too, for workspace hosts behind an auth proxy rather than the ALB: the
           router then proves their sessions with it, and the proxy's
           `X-Auth-Request-User` must be the same id the ALB puts in
           `x-amzn-oidc-identity`, or one person becomes two users.
@@ -1569,7 +1744,7 @@ in
           default = false;
           description = ''
             Emit OpenTelemetry metrics (run count/latency, tokens, derived cost,
-            sandbox population) over OTLP. OFF by default. The OTLP endpoint +
+            workspace population) over OTLP. OFF by default. The OTLP endpoint +
             headers come from the standard OTEL_EXPORTER_OTLP_* env (set via
             `otel.env` below) — vendor-neutral (Datadog/Grafana/Honeycomb/...).
           '';
@@ -1696,41 +1871,41 @@ in
           accept that).
         '';
       };
-      sandboxDomain = mkOption {
+      workspaceDomain = mkOption {
         type = types.str;
         default = "";
         example = "scooter.example.com";
         description = ''
           Parent domain of the per-conversation service origins. When set, each
           conversation's web services (marimo, files, the terminal, VS Code, ...) are
-          served from their own origin, `https://<label>.<sandboxDomain>/<service>/`,
+          served from their own origin, `https://<label>.<workspaceDomain>/<service>/`,
           where `<label>` is the first 8 characters of the conversation id, and no
-          longer under `/c/<id>/<service>/` on `host`. A page a sandbox serves then
+          longer under `/c/<id>/<service>/` on `host`. A page a workspace serves then
           can't script the Scooter UI or another conversation's services.
 
-          Needs a wildcard DNS record and certificate for `*.<sandboxDomain>`, and
-          renders a second Ingress for that wildcard host (`sandboxAnnotations`,
-          `sandboxTlsSecretName`) straight to the conversation-router. Every label
-          under it belongs to sandboxes, so don't put other hosts there. Empty keeps
+          Needs a wildcard DNS record and certificate for `*.<workspaceDomain>`, and
+          renders a second Ingress for that wildcard host (`workspaceAnnotations`,
+          `workspaceTlsSecretName`) straight to the conversation-router. Every label
+          under it belongs to workspaces, so don't put other hosts there. Empty keeps
           services on `host`.
 
           The ingress must authenticate the wildcard host the same way as `host`
           (e.g. the same ForwardAuth middleware, whose cookie must be valid on the
-          sandbox domain too).
+          workspace domain too).
         '';
       };
-      sandboxAnnotations = mkOption {
+      workspaceAnnotations = mkOption {
         type = types.attrsOf types.str;
         default = cfg.ingress.annotations;
         defaultText = literalExpression "config.scooter.ingress.annotations";
-        description = "Annotations for the sandbox-services Ingress (`*.<sandboxDomain>`); defaults to the main Ingress's.";
+        description = "Annotations for the sandbox-services Ingress (`*.<workspaceDomain>`); defaults to the main Ingress's.";
       };
-      sandboxTlsSecretName = mkOption {
+      workspaceTlsSecretName = mkOption {
         type = types.str;
         default = "";
         example = "scooter-sandbox-wildcard-tls";
         description = ''
-          The TLS Secret holding the wildcard cert for `*.<sandboxDomain>`. Empty +
+          The TLS Secret holding the wildcard cert for `*.<workspaceDomain>`. Empty +
           tls=true emits a spec.tls entry without a secretName (e.g. ACM on an ALB).
         '';
       };
@@ -1820,6 +1995,13 @@ in
           writers = [ "agent-host" ];
           note = "Asset metadata (bytes on dedicated PVC). Replaces in-memory blob URLs.";
         };
+        agent_memory_files = {
+          writers = [ "agent-host" ];
+          note = ''
+            What an extra ACP agent (`scooter.agent.acpAgents`, e.g. Hermes) remembers about a
+            conversation owner, one row per file in its home. agent-host loads it before the agent
+            starts and saves it after each turn; nothing else reads it.'';
+        };
         user_skills = {
           writers = [ "agent-host" ];
           note = ''
@@ -1897,7 +2079,7 @@ in
     {
       # Both guards are forced from the namespace name because every render produces
       # it, and both return it unchanged unless the mistake is present.
-      namespaces.${shipGate (legacyRoot (sandboxConfinement cfg.namespace))} = {
+      namespaces.${shipGate (legacyRoot (sandboxConfinement (showWarnings cfg.namespace)))} = {
         metadata.name = cfg.namespace;
       };
 
@@ -1911,7 +2093,7 @@ in
       };
 
       # The agent-host provisions per-conversation Sandboxes/SAs/PVCs and execs into
-      # sandbox pods, so it alone gets this namespaced RBAC.
+      # workspace pods, so it alone gets this namespaced RBAC.
       roles.agent-host = {
         metadata = { name = "agent-host"; namespace = cfg.namespace; };
         rules =
@@ -2020,11 +2202,11 @@ in
                   # This pod's own name (downward API): its identity for the Conversation
                   # CRD hostPod and generation fencing.
                   { name = "POD_NAME"; valueFrom.fieldRef.fieldPath = "metadata.name"; }
-                  { name = "SANDBOX_IMAGE"; value = cfg.sandboxImage; }
-                  # imagePullPolicy for the sandbox pods mirrors the platform pullPolicy,
+                  { name = "WORKSPACE_IMAGE"; value = cfg.workspace.image; }
+                  # imagePullPolicy for the workspace pods mirrors the platform pullPolicy,
                   # since the provisioner's default of Always fails on a local cluster
                   # without a registry.
-                  { name = "SANDBOX_PULL_POLICY"; value = cfg.pullPolicy; }
+                  { name = "WORKSPACE_PULL_POLICY"; value = cfg.pullPolicy; }
                   # Comma-separated SAs allowed to set a conversation `owner` on /agui
                   # (verified via TokenReview): webhooks always, the scheduler when enabled.
                   { name = "WEBHOOKS_SERVICE_ACCOUNT";
@@ -2057,11 +2239,11 @@ in
                   # history mirror.
                   { name = "LOCAL_STATE_PATH"; value = "/var/lib/agent-host/conversations"; }
                   # Ephemeral scratch (emptyDir) for goose's per-conversation cwd and
-                  # $HOME; the agent's real work execs into the sandbox.
+                  # $HOME; the agent's real work execs into the workspace.
                   { name = "SCRATCH_PATH"; value = "/var/lib/agent-scratch"; }
                   { name = "HOME"; value = "/var/lib/agent-scratch/home"; }
                   { name = "IDLE_SUSPEND_MS"; value = toString cfg.idleSuspendMs; }
-                  { name = "SANDBOX_UPDATE_POLICY"; value = cfg.sandboxUpdatePolicy; }
+                  { name = "WORKSPACE_UPDATE_POLICY"; value = cfg.workspace.updatePolicy; }
                 ]
                 ++ lib.optional cfg.conversationController.assets.enable
                   { name = "ASSETS_PATH"; value = "/var/lib/agent-assets"; }
@@ -2071,26 +2253,26 @@ in
                   { name = "TUNNEL_TRACE"; value = "1"; }
                 ++ [
                 ]
-                ++ lib.optional (cfg.sandboxRuntimeClass != null)
-                  # A cgroup-delegating RuntimeClass (e.g. crun) lets the sandbox's systemd
+                ++ lib.optional (cfg.workspace.runtimeClass != null)
+                  # A cgroup-delegating RuntimeClass (e.g. crun) lets the workspace's systemd
                   # run non-privileged in a private cgroup namespace; unset means the
                   # cluster default.
-                  { name = "SANDBOX_RUNTIME_CLASS"; value = cfg.sandboxRuntimeClass; }
+                  { name = "WORKSPACE_RUNTIME_CLASS"; value = cfg.workspace.runtimeClass; }
                 ++ [
-                  # The sandbox PVCs, built from scooter.sandbox.volumes.
-                  { name = "SANDBOX_VOLUME_CLAIMS"; value = builtins.toJSON cfg.sandbox.renderedVolumeClaims; }
+                  # The workspace PVCs, built from scooter.workspace.volumes.
+                  { name = "WORKSPACE_VOLUME_CLAIMS"; value = builtins.toJSON cfg.workspace.renderedVolumeClaims; }
                 ]
-                ++ (let wsv = cfg.sandbox.volumes.workspace; in
+                ++ (let wsv = cfg.workspace.volumes.workspace; in
                   # expand_workspace's limits; unset leaves the tool off.
                   lib.optionals (wsv.maxStorage != null) (
-                    [ { name = "SANDBOX_WORKSPACE_MAX_STORAGE"; value = wsv.maxStorage; } ]
+                    [ { name = "WORKSPACE_VOLUME_MAX_STORAGE"; value = wsv.maxStorage; } ]
                     ++ lib.optional (wsv.autoMaxStorage != null)
-                      { name = "SANDBOX_WORKSPACE_AUTO_MAX_STORAGE"; value = wsv.autoMaxStorage; }))
-                ++ lib.optional cfg.sandboxUserNamespace
-                  { name = "SANDBOX_USER_NAMESPACE"; value = "1"; }
-                ++ lib.optional cfg.allowUnconfinedSandbox
-                  # Without it the agent-host refuses to start an unconfined sandbox.
-                  { name = "SANDBOX_ALLOW_UNCONFINED"; value = "1"; }
+                      { name = "WORKSPACE_VOLUME_AUTO_MAX_STORAGE"; value = wsv.autoMaxStorage; }))
+                ++ lib.optional cfg.workspace.userNamespace
+                  { name = "WORKSPACE_USER_NAMESPACE"; value = "1"; }
+                ++ lib.optional cfg.workspace.allowUnconfined
+                  # Without it the agent-host refuses to start an unconfined workspace.
+                  { name = "WORKSPACE_ALLOW_UNCONFINED"; value = "1"; }
                 ++ lib.optional (cfg.retentionMaxAgeMs > 0)
                   # Auto-delete unstarred conversations inactive past the window (absent
                   # unless a deployment opts in).
@@ -2103,16 +2285,16 @@ in
                   # Agent identity and skills, written into the per-conversation
                   # .goosehints; SKILLS_DIR is the ConfigMap mount.
                   { name = "AGENT_NAME"; value = cfg.agent.name; }
-                  { name = "SKILLS_DIR"; value = "/etc/agent-sandbox/skills"; }
+                  { name = "SKILLS_DIR"; value = "/etc/scooter/skills"; }
                 ] ++ lib.optional (cfg.ingress.host != "")
-                  # Public chat UI base URL, so each sandbox gets a CONVERSATION_URL; keyed
+                  # Public chat UI base URL, so each workspace gets a CONVERSATION_URL; keyed
                   # on the host rather than ingress.enable because the host is public
                   # even when an external proxy fronts it.
                   { name = "PUBLIC_URL"; value = "https://${cfg.ingress.host}"; }
-                ++ lib.optional (cfg.ingress.sandboxDomain != "")
-                  # Per-conversation service origins: the provisioner hands each sandbox its
+                ++ lib.optional (cfg.ingress.workspaceDomain != "")
+                  # Per-conversation service origins: the provisioner hands each workspace its
                   # origin and the proxy serves services only there.
-                  { name = "SANDBOX_DOMAIN"; value = cfg.ingress.sandboxDomain; }
+                  { name = "WORKSPACE_DOMAIN"; value = cfg.ingress.workspaceDomain; }
                 ++ lib.optional cfg.auth.enforce
                   { name = "AUTH_ENFORCE"; value = "true"; }
                 ++ lib.optional (cfg.auth.mode != "header")
@@ -2132,7 +2314,7 @@ in
                 ++ lib.optional (cfg.auth.emailHeader != "x-auth-email")
                   { name = "AUTH_EMAIL_HEADER"; value = cfg.auth.emailHeader; }
                 ++ lib.optional (cfg.auth.sessionCookies != [ "_oauth2_proxy" "AWSELBAuthSessionCookie" ])
-                  # Session-cookie prefixes the web-service proxy keeps out of sandboxes.
+                  # Session-cookie prefixes the web-service proxy keeps out of workspaces.
                   { name = "AUTH_SESSION_COOKIES"; value = lib.concatStringsSep "," cfg.auth.sessionCookies; }
                 ++ lib.optional (cfg.auth.subEmailMap != { })
                   # Static sub->email seed for the learned identity store ("k=v,k=v").
@@ -2145,6 +2327,9 @@ in
                   { name = "SCHEDULER_TOKEN_PATH"; value = "/var/run/secrets/scheduler/token"; }
                 ] ++ lib.optional (cfg.scheduler.relayKey != "")
                     { name = "SCHEDULER_RELAY_KEY"; value = cfg.scheduler.relayKey; })
+                ++ lib.optional (cfg.agent.acpAgents != { })
+                  # Extra ACP agents beside the default one.
+                  { name = "ACP_AGENTS_JSON"; value = acpAgentsJson; }
                 ++ lib.optional (!cfg.fakeAgent)
                   # Real `goose acp`; the provider selects the model backend.
                   { name = "GOOSE_PROVIDER"; value = cfg.agent.provider; }
@@ -2155,7 +2340,7 @@ in
                   { name = "AWS_DEFAULT_REGION"; value = cfg.agent.region; }
                 ] ++ lib.optionals (!cfg.fakeAgent && cfg.agent.provider == "claude-code") [
                   # claude-code provider: the agent-host drives the agent via the Claude
-                  # Agent SDK, whose shell/file tools run in the sandbox through an
+                  # Agent SDK, whose shell/file tools run in the workspace through an
                   # in-process MCP server, with the subscription OAuth token from a Secret.
                   {
                     name = "CLAUDE_CODE_OAUTH_TOKEN";
@@ -2185,16 +2370,15 @@ in
                   (assert lib.assertMsg (!cfg.fakeAgent)
                     "scooter.agent.command and scooter.fakeAgent both pick the agent; set only one.";
                     { name = "GOOSE_BIN"; value = lib.getExe agentCommand; })
-                ++ lib.optional (cfg.sandboxResources != null || cfg.defaultSandboxSizeName != null)
-                  # The default size a new sandbox comes up at as a rendered k8s resources
-                  # block; the internal sandboxResources override wins because the test
-                  # size is Burstable, which a preset cannot express.
-                  { name = "SANDBOX_RESOURCES";
-                    value = builtins.toJSON (if cfg.sandboxResources != null then cfg.sandboxResources
-                      else cfg.defaultSandboxPresetResources);
+                ++ lib.optional (cfg.workspace.resources != null || cfg.workspace.defaultSizeName != null)
+                  # The default size a new workspace comes up at as a rendered k8s resources
+                  # block; the internal workspace.resources override wins.
+                  { name = "WORKSPACE_RESOURCES";
+                    value = builtins.toJSON (if cfg.workspace.resources != null then cfg.workspace.resources
+                      else cfg.workspace.defaultPresetResources);
                   }
-                ++ lib.optional (cfg.sandboxGpuResource != "nvidia.com/gpu")
-                  { name = "SANDBOX_GPU_RESOURCE"; value = cfg.sandboxGpuResource; }
+                ++ lib.optional (cfg.workspace.gpuResource != "nvidia.com/gpu")
+                  { name = "WORKSPACE_GPU_RESOURCE"; value = cfg.workspace.gpuResource; }
                 ++ [
                   # The agent-host mints a conversation token per conversation as the MCP
                   # endpoint's bearer credential and verifies it there, as does the broker
@@ -2234,7 +2418,7 @@ in
                   # on the broker, so the agent-host can relay a user's Approve/Deny.
                   { name = "APPROVAL_CONTRIBS_JSON"; value = approvalContribsJson; }
                 ++ lib.optional (agentHooks != [ ])
-                  # Conversation hooks the agent-host runs in each sandbox.
+                  # Conversation hooks the agent-host runs in each workspace.
                   { name = "AGENT_HOOKS_JSON"; value = builtins.toJSON agentHooks; }
                 ++ lib.optional (cfg.broker.enable && (config.contribs.tour.enable or false))
                   # Where `when: getting-started` hooks learn which conversation is the tour's.
@@ -2272,28 +2456,29 @@ in
                 ] ++ lib.optionals overlayCmNeeded [
                   # The manifest-overlay ConfigMap (patches deep-merged onto the generated
                   # Sandbox), read at create time so an edit lands on the next conversation.
-                  { name = "SANDBOX_MANIFEST_OVERLAY_CONFIGMAP"; value = "sandbox-manifest-overlay"; }
+                  { name = "WORKSPACE_MANIFEST_OVERLAY_CONFIGMAP"; value = "sandbox-manifest-overlay"; }
                 ] ++ [
                   # The named size catalog and which preset is the default, behind the UI
                   # dropdown and the agent's size discovery.
-                  { name = "SANDBOX_SIZES_JSON";
+                  { name = "WORKSPACE_SIZES_JSON";
                     value = builtins.toJSON (lib.mapAttrs (name: preset:
                       { cpu = preset.cpu; memory = preset.memory; }
-                      // lib.optionalAttrs (preset.cpuRequest != null) { cpuRequest = (checkCpuRequest name preset).cpuRequest; }
+                      # Only the requests that differ from their limit.
+                      // (let r = presetRequests name preset; in lib.optionalAttrs (r != { }) { requests = r; })
                       // lib.optionalAttrs (preset.gpu != null) { gpu = preset.gpu; }
                       # Omit an empty hint, since the agent and the dropdown branch on presence.
                       // lib.optionalAttrs (preset.hint != "") { hint = preset.hint; }
-                    ) cfg.sandboxSizes);
+                    ) cfg.workspace.sizes);
                   }
                   # "" (not null) when no presets are configured, since an env value must be
                   # a string and the agent-host reads empty as no default.
-                  { name = "SANDBOX_DEFAULT_SIZE_NAME";
-                    value = if cfg.defaultSandboxSizeName == null then "" else cfg.defaultSandboxSizeName;
+                  { name = "WORKSPACE_DEFAULT_SIZE_NAME";
+                    value = if cfg.workspace.defaultSizeName == null then "" else cfg.workspace.defaultSizeName;
                   }
                 ] ++ lib.optionals (cfg.deployTools.scooterConfigMap != null) [
                   # Generic deployment tool injection: the agent-host mounts the .scooter
                   # ConfigMap, projects the token audiences, and sets the deployment env
-                  # on each sandbox.
+                  # on each workspace.
                   { name = "SCOOTER_CONFIGMAP"; value = cfg.deployTools.scooterConfigMap; }
                 ] ++ lib.optional (cfg.deployTools.tokenAudiences != [ ])
                   { name = "SCOOTER_TOKEN_AUDIENCES"; value = lib.concatStringsSep "," cfg.deployTools.tokenAudiences; }
@@ -2302,8 +2487,8 @@ in
                   # round-trip losslessly.
                   { name = "SCOOTER_ENV"; value = builtins.toJSON cfg.deployTools.env; }
                 ++ lib.optional (cfg.deployTools.configFiles != { })
-                  # Mounted by the agent-host as a flat dir at /etc/agent-sandbox/config in
-                  # each sandbox, file-based so multi-line config survives the CRD controller.
+                  # Mounted by the agent-host as a flat dir at /etc/scooter/config in
+                  # each workspace, file-based so multi-line config survives the CRD controller.
                   { name = "SCOOTER_CONFIG_FILES_CONFIGMAP"; value = "deploy-config-files"; }
                 ++ lib.optionals cfg.observability.otel.enable ([
                   # OTel metrics on; the OTLP endpoint/headers come from
@@ -2313,7 +2498,7 @@ in
                 ] ++ lib.optional (cfg.observability.otel.environment != null)
                     { name = "OTEL_DEPLOYMENT_ENVIRONMENT"; value = cfg.observability.otel.environment; }
                   ++ lib.optional (cfg.observability.otel.pricing != { })
-                    { name = "AGENT_PRICING_FILE"; value = "/etc/agent-sandbox/pricing/pricing.json"; }
+                    { name = "AGENT_PRICING_FILE"; value = "/etc/scooter/pricing/pricing.json"; }
                   ++ lib.mapAttrsToList (k: v: { name = k; value = v; }) cfg.observability.otel.env)
                 ++ lib.optionals cfg.webhooks.enable ([
                   # Read access to the webhooks conversation_map and identity store, using
@@ -2363,12 +2548,12 @@ in
                   { name = "assets"; mountPath = "/var/lib/agent-assets"; }
                 ++ lib.optional (cfg.agent.skills != { })
                   # Skills ConfigMap -> read per conversation into .goosehints.
-                  { name = "skills"; mountPath = "/etc/agent-sandbox/skills"; readOnly = true; }
+                  { name = "skills"; mountPath = "/etc/scooter/skills"; readOnly = true; }
                 ++ lib.optional (cfg.ui.themes != { })
                   { name = "themes"; mountPath = "/etc/scooter/themes"; readOnly = true; }
                 ++ lib.optional (cfg.observability.otel.enable && cfg.observability.otel.pricing != { })
                   # Per-model price table -> cost derivation (AGENT_PRICING_FILE).
-                  { name = "pricing"; mountPath = "/etc/agent-sandbox/pricing"; readOnly = true; }
+                  { name = "pricing"; mountPath = "/etc/scooter/pricing"; readOnly = true; }
                 ++ lib.optional cfg.broker.enable
                   # The agent-host's own broker token for the approve/deny and /contrib-api
                   # relays, and the links queries it makes.
@@ -2379,7 +2564,8 @@ in
                 ++ lib.optional cfg.scheduler.enable
                   { name = "scheduler-token"; mountPath = "/var/run/secrets/scheduler"; readOnly = true; }
                 ++ lib.optional cfg.warmStore.enable
-                  { name = "warm-store-token"; mountPath = "/var/run/secrets/warm-store"; readOnly = true; };
+                  { name = "warm-store-token"; mountPath = "/var/run/secrets/warm-store"; readOnly = true; }
+                ++ lib.mapAttrsToList (name: _: { name = "acp-${name}-files"; mountPath = acpSecretDir name; readOnly = true; }) acpSecretVolumes;
                 readinessProbe.httpGet = { path = "/healthz"; port = "agui"; };
                 # preStop sleeps so endpoint removal propagates before SIGTERM, and the
                 # grace period stays above preStop + SHUTDOWN_TIMEOUT_MS so the drain can
@@ -2416,7 +2602,8 @@ in
               ++ lib.optional cfg.warmStore.enable
                 # Audience `warm-store`, which the controller's /reserve checks.
                 { name = "warm-store-token";
-                  projected.sources = [{ serviceAccountToken = { audience = "warm-store"; path = "token"; }; }]; };
+                  projected.sources = [{ serviceAccountToken = { audience = "warm-store"; path = "token"; }; }]; }
+              ++ lib.mapAttrsToList (name: sources: { name = "acp-${name}-files"; projected = { inherit sources; }; }) acpSecretVolumes;
             };
           };
         };
@@ -2437,8 +2624,8 @@ in
             (if builtins.isAttrs theme then builtins.toJSON theme else builtins.readFile theme)) cfg.ui.themes;
         };
       } // lib.optionalAttrs (cfg.deployTools.configFiles != { }) {
-        # Deployment config files mounted as a flat dir at /etc/agent-sandbox/config in
-        # each sandbox (SCOOTER_CONFIG_FILES_CONFIGMAP).
+        # Deployment config files mounted as a flat dir at /etc/scooter/config in
+        # each workspace (SCOOTER_CONFIG_FILES_CONFIGMAP).
         deploy-config-files = {
           metadata = { name = "deploy-config-files"; namespace = cfg.namespace; };
           data = cfg.deployTools.configFiles;
@@ -2450,8 +2637,8 @@ in
           metadata = { name = "sandbox-manifest-overlay"; namespace = cfg.namespace; };
           # Each key holds a whole patch as YAML; the host merges contrib under consumer,
           # so a deployment can override a contrib's env or volume by name.
-          data = lib.optionalAttrs (cfg.deployTools.sandboxManifestOverlay != { }) {
-            "overlay.yaml" = builtins.toJSON cfg.deployTools.sandboxManifestOverlay;
+          data = lib.optionalAttrs (cfg.deployTools.workspaceManifestOverlay != { }) {
+            "overlay.yaml" = builtins.toJSON cfg.deployTools.workspaceManifestOverlay;
           } // lib.optionalAttrs (contribPodOverlay != { }) {
             "contrib.yaml" = builtins.toJSON contribPodOverlay;
           };
@@ -2478,8 +2665,8 @@ in
         spec = {
           selector.app = "conversation-router";  # the front door always fronts the router
           ports = [{ port = 8080; targetPort = "agui"; name = "agui"; }]
-            # The router's sandbox-host listener, for the wildcard Ingress only.
-            ++ lib.optional (cfg.ingress.sandboxDomain != "") { port = 8082; targetPort = "sandbox"; name = "sandbox"; };
+            # The router's workspace-host listener, for the wildcard Ingress only.
+            ++ lib.optional (cfg.ingress.workspaceDomain != "") { port = 8082; targetPort = "sandbox"; name = "sandbox"; };
         };
       };
       # ClusterIP Service selecting the agent-host pods directly: the router's fallback
@@ -2594,10 +2781,10 @@ in
                 # client_max_body_size on /agui, sized for scooter.uploads.
                 name = "UPLOAD_MAX_BODY";
                 value = uploadMaxBody;
-              }] ++ lib.optional (cfg.ingress.sandboxDomain != "")
-                # nginx lets /chat/<id> be framed only by that conversation's own sandbox
-                # origin, <label>.<sandboxDomain> (services/ui/image/nginx.nix).
-                { name = "SANDBOX_DOMAIN"; value = cfg.ingress.sandboxDomain; }
+              }] ++ lib.optional (cfg.ingress.workspaceDomain != "")
+                # nginx lets /chat/<id> be framed only by that conversation's own workspace
+                # origin, <label>.<workspaceDomain> (services/ui/image/nginx.nix).
+                { name = "WORKSPACE_DOMAIN"; value = cfg.ingress.workspaceDomain; }
               ++ lib.optionals cfg.observability.browserTelemetry.enable [
                 # Where nginx forwards /telemetry/, asserted rather than defaulted because
                 # a wrong collector URL fails silently.
@@ -2674,21 +2861,21 @@ in
         };
       };
     })
-    # The per-conversation service origins: `*.<sandboxDomain>` straight to the
-    # conversation-router's sandbox listener (port `sandbox` on the `agent-host`
+    # The per-conversation service origins: `*.<workspaceDomain>` straight to the
+    # conversation-router's workspace listener (port `sandbox` on the `agent-host`
     # Service). That listener serves a conversation's web services and nothing else,
     # so no other router endpoint is reachable through the wildcard host.
-    (lib.mkIf (cfg.ingress.enable && cfg.ingress.sandboxDomain != "") {
+    (lib.mkIf (cfg.ingress.enable && cfg.ingress.workspaceDomain != "") {
       ingresses.sandbox-services = {
         metadata = {
           name = "sandbox-services";
           namespace = cfg.namespace;
-          annotations = cfg.ingress.sandboxAnnotations;
+          annotations = cfg.ingress.workspaceAnnotations;
         };
         spec = {
           ingressClassName = lib.mkIf (cfg.ingress.className != "") cfg.ingress.className;
           rules = [{
-            host = "*.${cfg.ingress.sandboxDomain}";
+            host = "*.${cfg.ingress.workspaceDomain}";
             http.paths = [{
               path = "/";
               pathType = "Prefix";
@@ -2696,9 +2883,9 @@ in
             }];
           }];
           tls = lib.optionals cfg.ingress.tls [
-            ({ hosts = [ "*.${cfg.ingress.sandboxDomain}" ]; }
-              // lib.optionalAttrs (cfg.ingress.sandboxTlsSecretName != "") {
-                secretName = cfg.ingress.sandboxTlsSecretName;
+            ({ hosts = [ "*.${cfg.ingress.workspaceDomain}" ]; }
+              // lib.optionalAttrs (cfg.ingress.workspaceTlsSecretName != "") {
+                secretName = cfg.ingress.workspaceTlsSecretName;
               })
           ];
         };

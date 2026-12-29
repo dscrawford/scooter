@@ -23,6 +23,7 @@ from .allocate import (
     PoolPv,
 )
 from .janitor import (
+    ANN_MARKER_VERSION,
     LBL_MARKER_PVC,
     LBL_WARM_SEED,
     WARM_PVC_PREFIX,
@@ -78,11 +79,11 @@ class ControllerK8s:
 
     :param namespace: where Sandboxes, PVCs and Jobs live.
     :param pool_storage_class: the Retain StorageClass pool PVs are provisioned on.
-    :param warm_job_image: sandbox image the warm Job boots.
+    :param warm_job_image: workspace image the warm Job boots.
     :param warm_golden_expr: the Nix expression the warm Job builds into the upper.
     :param overlay_storage: size of each warm PVC.
-    :param runtime_class: RuntimeClass for the warm Job, matching the sandboxes.
-    :param user_namespace: run the warm Job in its own user namespace, matching the sandboxes.
+    :param runtime_class: RuntimeClass for the warm Job, matching the workspaces.
+    :param user_namespace: run the warm Job in its own user namespace, matching the workspaces.
     """
 
     namespace: str
@@ -95,7 +96,7 @@ class ControllerK8s:
 
     # --- observe -------------------------------------------------------------------
     def list_pvs(self) -> list[dict]:
-        """Every PV, raw: pool PVs plus the workspace PVs that pin sandboxes to nodes."""
+        """Every PV, raw: pool PVs plus the workspace PVs that pin workspaces to nodes."""
         core, _, _, _ = _apis()
         return _items(core.list_persistent_volume(_preload_content=False))
 
@@ -125,7 +126,7 @@ class ControllerK8s:
         resp = custom.list_namespaced_custom_object(SANDBOX_GROUP, SANDBOX_VERSION, self.namespace, SANDBOX_PLURAL)
         out: dict[str, Sandbox] = {}
         for cr in resp.get("items", []):
-            sb = to_sandbox(cr)
+            sb = to_workspace(cr)
             out[sb.name] = sb
         return out
 
@@ -137,7 +138,7 @@ class ControllerK8s:
             if e.status == 404:
                 return None
             raise
-        return to_sandbox(cr)
+        return to_workspace(cr)
 
     def mounted_claims(self) -> set[str]:
         """PVC names a non-terminal pod mounts."""
@@ -186,14 +187,15 @@ class ControllerK8s:
                 jobs[pvc] = WarmJob("running", node)
         return jobs, seconds
 
-    def marker_jobs(self) -> dict[str, MarkerStatus]:
-        """Marker-check results by the PVC they read."""
+    def marker_jobs(self) -> dict[tuple[str, str], MarkerStatus]:
+        """Marker-check results by the PVC they read and the PVC version they judge."""
         _, _, batch, _ = _apis()
-        out: dict[str, MarkerStatus] = {}
+        out: dict[tuple[str, str], MarkerStatus] = {}
         for job in _items(batch.list_namespaced_job(self.namespace, label_selector=LBL_MARKER_PVC, _preload_content=False)):
-            pvc = (job["metadata"].get("labels") or {}).get(LBL_MARKER_PVC)
-            if pvc and job["metadata"].get("deletionTimestamp") is None:
-                out[pvc] = marker_status(job)
+            meta = job["metadata"]
+            pvc = (meta.get("labels") or {}).get(LBL_MARKER_PVC)
+            if pvc and meta.get("deletionTimestamp") is None:
+                out[(pvc, (meta.get("annotations") or {}).get(ANN_MARKER_VERSION, ""))] = marker_status(job)
         return out
 
     # --- PV writes, each a resourceVersion CAS ---
@@ -259,13 +261,19 @@ class ControllerK8s:
         core.patch_persistent_volume(pv_name, {"metadata": {"annotations": {ANN_SHUTDOWN: "clean"}}})
 
     # --- PVCs and Jobs ------------------------------------------------------------------
-    def delete_pvc(self, name: str) -> None:
+    def delete_pvc(self, name: str, resource_version: str | None = None) -> bool:
+        """Delete `name`, only at `resource_version` if given; False if gone or changed."""
         core, _, _, _ = _apis()
+        body = None
+        if resource_version:
+            body = client.V1DeleteOptions(preconditions=client.V1Preconditions(resource_version=resource_version))
         try:
-            core.delete_namespaced_persistent_volume_claim(name, self.namespace)
+            core.delete_namespaced_persistent_volume_claim(name, self.namespace, body=body)
         except client.ApiException as e:
-            if e.status != 404:
-                raise
+            if e.status in (404, 409):
+                return False
+            raise
+        return True
 
     def set_pvc_label(self, name: str, key: str, value: str | None) -> None:
         core, _, _, _ = _apis()
@@ -287,10 +295,10 @@ class ControllerK8s:
             self.namespace, label_selector=f"{LBL_WARM_PVC}={pvc}", propagation_policy="Background"
         )
 
-    def start_marker_check(self, pvc: str) -> None:
+    def start_marker_check(self, pvc: str, version: str) -> None:
         """A read-only Job that succeeds iff the clean-shutdown marker is on the upper."""
         _, _, batch, _ = _apis()
-        batch.create_namespaced_job(self.namespace, self.marker_job_manifest(pvc))
+        batch.create_namespaced_job(self.namespace, self.marker_job_manifest(pvc, version))
 
     def marker_check_script(self) -> str:
         """Clean means the marker exists and reports an upper no bigger than a PVC."""
@@ -298,9 +306,13 @@ class ControllerK8s:
         upper_bytes = f"sed -n 's/.*\"upperBytes\":\\([0-9]*\\).*/\\1/p' {CLEAN_MARKER_PATH}"
         return f'test -f {CLEAN_MARKER_PATH} && n=$({upper_bytes}) && [ "${{n:-0}}" -le {cap} ]'
 
-    def marker_job_manifest(self, pvc: str) -> client.V1Job:
+    def marker_job_manifest(self, pvc: str, version: str) -> client.V1Job:
         return client.V1Job(
-            metadata=client.V1ObjectMeta(generate_name="warm-marker-check-", labels={LBL_MARKER_PVC: pvc}),
+            metadata=client.V1ObjectMeta(
+                generate_name="warm-marker-check-",
+                labels={LBL_MARKER_PVC: pvc},
+                annotations={ANN_MARKER_VERSION: version},
+            ),
             spec=client.V1JobSpec(
                 backoff_limit=0,
                 ttl_seconds_after_finished=300,
@@ -324,7 +336,7 @@ class ControllerK8s:
         )
 
     def start_warm(self, image_tag: str, node: str | None) -> str:
-        """A warm PVC plus the Job that boots the sandbox image against it."""
+        """A warm PVC plus the Job that boots the workspace image against it."""
         core, _, batch, _ = _apis()
         pvc = core.create_namespaced_persistent_volume_claim(
             self.namespace,
@@ -345,7 +357,7 @@ class ControllerK8s:
         return name
 
     def _warm_job_manifest(self, pvc_name: str, image_tag: str, node: str | None = None) -> client.V1Job:
-        """The warm Job: an initContainer writes .warm-request, then the sandbox boots, warms and powers off."""
+        """The warm Job: an initContainer writes .warm-request, then the workspace boots, warms and powers off."""
         init = client.V1Container(
             name="warm-request",
             image="busybox:1.36",
@@ -475,10 +487,11 @@ def to_pvc(pvc: dict) -> Pvc:
         labels=dict(meta.get("labels") or {}),
         terminating=meta.get("deletionTimestamp") is not None,
         created_at=_epoch(created) if created else 0.0,
+        resource_version=meta.get("resourceVersion") or "",
     )
 
 
-def to_sandbox(cr: dict) -> Sandbox:
+def to_workspace(cr: dict) -> Sandbox:
     meta = cr.get("metadata", {})
     spec = cr.get("spec", {})
     image = ""
